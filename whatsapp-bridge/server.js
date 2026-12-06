@@ -45,6 +45,48 @@ let sendInProgress = false;
 let sendInProgressSince = 0;
 let sendQueue = Promise.resolve();
 let socketGeneration = 0;
+let consecutiveFailures = 0;
+let cachedWaVersion = null;
+
+const FALLBACK_WA_VERSION = [2, 3000, 1057607588];
+
+function isValidWaVersion(v) {
+  return Array.isArray(v) && v.length === 3 && v.every((n) => Number.isFinite(n));
+}
+
+async function resolveWaVersion(baileys) {
+  const { fetchLatestWaWebVersion, fetchLatestBaileysVersion } = baileys;
+  if (typeof fetchLatestWaWebVersion === "function") {
+    try {
+      const res = await withTimeout(fetchLatestWaWebVersion({}), 6000, "WA Web version lookup");
+      if (res?.isLatest && isValidWaVersion(res.version)) {
+        cachedWaVersion = res.version;
+        return res.version;
+      }
+      if (isValidWaVersion(res?.version) && !res?.error) {
+        cachedWaVersion = res.version;
+        return res.version;
+      }
+    } catch (err) {
+      console.warn("[WhatsApp] fetchLatestWaWebVersion failed:", err.message);
+    }
+  }
+  if (isValidWaVersion(cachedWaVersion)) {
+    return cachedWaVersion;
+  }
+  if (typeof fetchLatestBaileysVersion === "function") {
+    try {
+      const res = await withTimeout(fetchLatestBaileysVersion(), 4000, "Baileys version lookup");
+      if (res?.isLatest && isValidWaVersion(res.version)) {
+        cachedWaVersion = res.version;
+        return res.version;
+      }
+    } catch {
+      /* ignore deprecated version endpoint errors */
+    }
+  }
+  return FALLBACK_WA_VERSION;
+}
 
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -173,7 +215,9 @@ function closeCurrentSocket() {
 
 function scheduleReconnect(delayMs = 2000) {
   clearTimeout(reconnectTimer);
+  const myGen = socketGeneration;
   reconnectTimer = setTimeout(() => {
+    if (myGen !== socketGeneration) return;
     void initializeClient({ fresh: false }).catch((err) => {
       console.error("[WhatsApp] Reconnect failed:", err.message);
     });
@@ -181,10 +225,18 @@ function scheduleReconnect(delayMs = 2000) {
 }
 
 async function initializeClient({ fresh = false } = {}) {
-  if (initInProgress) return;
-  initInProgress = true;
-  clearTimeout(reconnectTimer);
   const myGen = ++socketGeneration;
+  clearTimeout(reconnectTimer);
+
+  if (fresh) {
+    // Allow Reset Connection to interrupt an in-flight setup cleanly.
+    consecutiveFailures = 0;
+    cachedWaVersion = null;
+    initInProgress = false;
+  } else if (initInProgress) {
+    return;
+  }
+  initInProgress = true;
 
   try {
     ensureAuthDir();
@@ -205,23 +257,16 @@ async function initializeClient({ fresh = false } = {}) {
       : "Starting WhatsApp connection — QR code will appear in a few seconds.";
     state.waState = null;
 
+    const baileys = await getBaileys();
     const {
       default: makeWASocket,
       useMultiFileAuthState,
       DisconnectReason,
-      fetchLatestBaileysVersion,
       Browsers,
-    } = await getBaileys();
+    } = baileys;
 
     const { state: authState, saveCreds } = await useMultiFileAuthState(BAILEYS_AUTH_DIR);
-
-    let version;
-    try {
-      const latest = await withTimeout(fetchLatestBaileysVersion(), 5000, "WA version lookup");
-      version = latest?.version;
-    } catch {
-      version = undefined;
-    }
+    const version = await resolveWaVersion(baileys);
 
     if (myGen !== socketGeneration) return;
 
@@ -245,6 +290,7 @@ async function initializeClient({ fresh = false } = {}) {
       const { connection, lastDisconnect, qr } = update;
 
       if (qr) {
+        consecutiveFailures = 0;
         try {
           state.qr = await QRCode.toDataURL(qr, {
             margin: 2,
@@ -270,6 +316,7 @@ async function initializeClient({ fresh = false } = {}) {
       }
 
       if (connection === "open") {
+        consecutiveFailures = 0;
         state.ready = true;
         state.phase = "ready";
         state.qr = null;
@@ -292,6 +339,7 @@ async function initializeClient({ fresh = false } = {}) {
           statusCode === 401 ||
           statusCode === DisconnectReason.badSession
         ) {
+          consecutiveFailures = 0;
           console.warn("[WhatsApp] Session logged out or invalid — clearing for fresh QR.");
           wipeBaileysAuth();
           state.phase = "starting";
@@ -300,9 +348,21 @@ async function initializeClient({ fresh = false } = {}) {
           return;
         }
 
-        const delay = statusCode === DisconnectReason.restartRequired ? 400 : 2000;
+        consecutiveFailures += 1;
+        if (statusCode === 405) {
+          cachedWaVersion = null;
+          if (!hasSessionLinked() && consecutiveFailures >= 2) {
+            wipeBaileysAuth();
+          }
+        }
+
+        const isRestart = statusCode === DisconnectReason.restartRequired;
+        const delay = isRestart ? 400 : Math.min(30000, 2000 * Math.pow(2, Math.min(consecutiveFailures - 1, 4)));
         state.phase = state.sessionLinked ? "restoring" : "starting";
-        state.lastError = "Reconnecting to WhatsApp…";
+        state.lastError =
+          consecutiveFailures >= 3 && statusCode
+            ? `WhatsApp connection interrupted (code ${statusCode}: ${reasonMsg}) — retrying… Click Reset Connection if QR does not appear.`
+            : "Reconnecting to WhatsApp…";
         scheduleReconnect(delay);
       }
     });
@@ -311,7 +371,9 @@ async function initializeClient({ fresh = false } = {}) {
     state.lastError = `WhatsApp failed to start: ${err.message}`;
     console.error("[WhatsApp] initializeClient error:", err);
   } finally {
-    initInProgress = false;
+    if (myGen === socketGeneration) {
+      initInProgress = false;
+    }
   }
 }
 

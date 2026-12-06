@@ -3220,15 +3220,21 @@ function renderWhatsAppConnectBody(status = null) {
     lastRenderedWhatsAppQr = null;
     const hosted = isWhatsAppHosted(status);
     const restoring = isWhatsAppSessionRestoring(status);
-    if (hosted && (status?.phase === "starting" || status?.phase === "booting") && !status?.ready) {
+    if (
+      hosted &&
+      (status?.phase === "starting" ||
+        status?.phase === "booting" ||
+        (status?.phase === "connecting" && !status?.sessionLinked)) &&
+      !status?.ready
+    ) {
       const elapsed = status.startupSeconds || 0;
       const pct = Math.min(90, 15 + elapsed * 3);
       const stuckHint =
         elapsed >= 40
           ? "Scanner is taking longer than usual. Click <strong>Reset Connection</strong> below to force a fresh QR code."
           : elapsed >= 15
-            ? "Chrome is loading on the server — QR usually appears within <strong>30–60 seconds</strong>. Keep this window open."
-            : "Starting scanner on the server — QR will appear here shortly. Keep this window open.";
+            ? "Connecting to WhatsApp on the server — QR usually appears within a few seconds. Keep this window open."
+            : "Starting WhatsApp connection on the server — QR will appear here shortly. Keep this window open.";
       body.innerHTML = `
         <p class="wa-connect-msg">Starting WhatsApp scanner${elapsed ? ` (${elapsed}s)` : ""}…</p>
         <div class="wa-connect-progress"><div class="wa-connect-progress-bar" style="width:${pct}%"></div></div>
@@ -3258,9 +3264,11 @@ function renderWhatsAppConnectBody(status = null) {
         : status.phase === "reconnecting"
           ? "Reconnecting WhatsApp…"
           : status.phase === "connecting"
-            ? hosted
-              ? `Phone linked — finishing setup on server${elapsed ? ` (${elapsed}s)` : ""}…`
-              : `Phone linked — finishing setup${elapsed ? ` (${elapsed}s)` : ""}…`
+            ? status.sessionLinked
+              ? hosted
+                ? `Phone linked — finishing setup on server${elapsed ? ` (${elapsed}s)` : ""}…`
+                : `Phone linked — finishing setup${elapsed ? ` (${elapsed}s)` : ""}…`
+              : "Connecting to WhatsApp…"
             : `Loading WhatsApp Web… ${pct}%`;
     const hint = restoring
       ? "You already linked WhatsApp — no need to scan again unless a new QR appears below. Bills can be sent from any device once status shows Ready."
