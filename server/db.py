@@ -5,12 +5,14 @@ from __future__ import annotations
 import os
 import sqlite3
 import threading
+import time
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Iterator
 from urllib.parse import quote_plus, urlparse
 
-from paths import sqlite_db_path
+from paths import data_dir, sqlite_db_path
+from stores import DEFAULT_STORE_CODE, get_store
 
 DB_PATH = sqlite_db_path()
 
@@ -125,42 +127,83 @@ def _collect_postgres_urls() -> list[str]:
 
 
 _pg_reachable: bool | None = None
+_pg_probe_ts: float = 0.0
 _using_sqlite_fallback = False
 _pg_pool = None
 _pg_pool_lock = threading.Lock()
 
+_PG_PROBE_OK_TTL = 30.0
+_PG_PROBE_FAIL_TTL = 12.0
+
+
+def _fallback_allowed() -> bool:
+    return os.environ.get("DATABASE_FALLBACK_SQLITE", "1").strip().lower() not in (
+        "0",
+        "false",
+        "no",
+    )
+
 
 def _invalidate_postgres_probe() -> None:
-    global _pg_reachable
+    global _pg_reachable, _pg_probe_ts
     _pg_reachable = None
+    _pg_probe_ts = 0.0
+
+
+def reset_pg_pool() -> None:
+    global _pg_pool, _created_pg_schemas
+    with _pg_pool_lock:
+        old = _pg_pool
+        _pg_pool = None
+        _created_pg_schemas = set()
+    if old is not None:
+        try:
+            old.closeall()
+        except Exception:
+            pass
+
+
+def _mark_postgres_unreachable() -> None:
+    global _pg_reachable, _pg_probe_ts, _using_sqlite_fallback
+    _pg_reachable = False
+    _pg_probe_ts = time.monotonic()
+    _using_sqlite_fallback = _fallback_allowed()
+    reset_pg_pool()
 
 
 def _postgres_probe(*, force: bool = False) -> bool:
-    global _pg_reachable
+    global _pg_reachable, _pg_probe_ts
+    now = time.monotonic()
     if not force and _pg_reachable is not None:
-        return _pg_reachable
+        ttl = _PG_PROBE_OK_TTL if _pg_reachable else _PG_PROBE_FAIL_TTL
+        if now - _pg_probe_ts < ttl:
+            return _pg_reachable
 
     urls = _collect_postgres_urls()
     if not urls:
         _pg_reachable = False
+        _pg_probe_ts = now
         return False
 
     try:
         import psycopg2
     except ImportError:
         _pg_reachable = False
+        _pg_probe_ts = now
         return False
 
     for url in urls:
         try:
-            conn = psycopg2.connect(_postgres_connect_url(url), connect_timeout=5)
+            conn = psycopg2.connect(_postgres_connect_url(url), connect_timeout=12)
             conn.close()
             _pg_reachable = True
+            _pg_probe_ts = time.monotonic()
             return True
         except Exception:
             continue
 
     _pg_reachable = False
+    _pg_probe_ts = time.monotonic()
     return False
 
 
@@ -171,10 +214,10 @@ def postgres_fallback_to_sqlite() -> bool:
 
 def _should_use_sqlite_fallback() -> bool:
     global _using_sqlite_fallback
-    if not is_railway() or not _collect_postgres_urls():
+    if not _collect_postgres_urls():
         _using_sqlite_fallback = False
         return False
-    if os.environ.get("DATABASE_FALLBACK_SQLITE", "1").lower() in ("0", "false", "no"):
+    if not _fallback_allowed():
         _using_sqlite_fallback = False
         return False
     if _postgres_probe():
@@ -333,9 +376,10 @@ class DbCursor:
 
 
 class DbConnection:
-    def __init__(self, conn: Any, is_pg: bool) -> None:
+    def __init__(self, conn: Any, is_pg: bool, schema: str = "public") -> None:
         self._conn = conn
         self._is_pg = is_pg
+        self._schema = schema
 
     def _adapt_sql(self, sql: str) -> str:
         return sql.replace("?", "%s") if self._is_pg else sql
@@ -391,9 +435,9 @@ class DbConnection:
             cur.execute(
                 """
                 SELECT column_name FROM information_schema.columns
-                WHERE table_schema = 'public' AND table_name = %s
+                WHERE table_schema = %s AND table_name = %s
                 """,
-                (table,),
+                (self._schema, table),
             )
             return {row["column_name"] for row in cur.fetchall()}
         rows = self.execute(f"PRAGMA table_info({table})").fetchall()
@@ -427,7 +471,11 @@ def _get_pg_pool():
                     8,
                     url,
                     cursor_factory=RealDictCursor,
-                    connect_timeout=10,
+                    connect_timeout=12,
+                    keepalives=1,
+                    keepalives_idle=30,
+                    keepalives_interval=10,
+                    keepalives_count=3,
                     options="-c statement_timeout=15000 -c lock_timeout=8000",
                 )
                 return _pg_pool
@@ -437,27 +485,190 @@ def _get_pg_pool():
         raise last_error or RuntimeError("No PostgreSQL connection URL available")
 
 
+_created_pg_schemas: set[str] = set()
+_schema_lock = threading.Lock()
+
+
+def _ensure_pg_schema(conn: Any, schema: str) -> None:
+    if schema == "public" or schema in _created_pg_schemas:
+        return
+    if not schema.replace("_", "").isalnum():
+        raise ValueError(f"Invalid schema name: {schema}")
+    with _schema_lock:
+        if schema in _created_pg_schemas:
+            return
+        cur = conn.cursor()
+        cur.execute(f"CREATE SCHEMA IF NOT EXISTS {schema}")
+        conn.commit()
+        _created_pg_schemas.add(schema)
+
+
+_initialized_sqlite_files: set[str] = set()
+
+_SQLITE_BOOTSTRAP_DDL = """
+CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS customers (
+    phone_key TEXT PRIMARY KEY,
+    phone TEXT NOT NULL,
+    name TEXT,
+    profile_created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    is_favorite INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS bills (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    bill_no TEXT NOT NULL UNIQUE,
+    created_at TEXT NOT NULL,
+    customer_name TEXT,
+    customer_phone TEXT,
+    phone_key TEXT,
+    delivery_date TEXT,
+    delivery_time TEXT,
+    delivery_display TEXT,
+    service_mode TEXT NOT NULL DEFAULT 'door-pickup',
+    home_service_mode TEXT DEFAULT 'door-pickup',
+    shop_service_mode TEXT DEFAULT '',
+    payment_type TEXT DEFAULT '',
+    payment_info TEXT DEFAULT '',
+    subtotal REAL NOT NULL DEFAULT 0,
+    discount_percent REAL NOT NULL DEFAULT 0,
+    discount_amount REAL NOT NULL DEFAULT 0,
+    total REAL NOT NULL DEFAULT 0,
+    offer_id TEXT DEFAULT '',
+    offer_purpose TEXT DEFAULT '',
+    offer_details TEXT DEFAULT '',
+    sent_via TEXT NOT NULL DEFAULT 'saved',
+    delivery_status TEXT NOT NULL DEFAULT 'pending',
+    completed_at TEXT,
+    FOREIGN KEY (phone_key) REFERENCES customers(phone_key)
+);
+CREATE TABLE IF NOT EXISTS bill_items (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    bill_id INTEGER NOT NULL,
+    item_key TEXT,
+    name TEXT NOT NULL,
+    service TEXT NOT NULL,
+    category TEXT,
+    rate REAL NOT NULL,
+    qty REAL NOT NULL DEFAULT 1,
+    unit TEXT DEFAULT '',
+    starch INTEGER NOT NULL DEFAULT 0,
+    FOREIGN KEY (bill_id) REFERENCES bills(id) ON DELETE CASCADE
+);
+CREATE TABLE IF NOT EXISTS expenditures (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL,
+    amount REAL NOT NULL,
+    created_at TEXT NOT NULL
+);
+INSERT OR IGNORE INTO settings (key, value) VALUES ('bill_counter', '1');
+"""
+
+
+def _open_sqlite_connection(store: Any) -> sqlite3.Connection:
+    db_path = (
+        DB_PATH
+        if store.code == DEFAULT_STORE_CODE
+        else data_dir() / store.sqlite_filename
+    )
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    raw = sqlite3.connect(db_path)
+    raw.row_factory = sqlite3.Row
+    raw.execute("PRAGMA foreign_keys = ON")
+    key = str(db_path.resolve())
+    if key not in _initialized_sqlite_files:
+        raw.executescript(_SQLITE_BOOTSTRAP_DDL)
+        raw.commit()
+        _initialized_sqlite_files.add(key)
+    return raw
+
+
+def _checkout_ready_pg_conn(schema: str) -> tuple[Any, Any]:
+    import psycopg2
+
+    last_exc: Exception | None = None
+    for attempt in range(2):
+        pool = None
+        conn = None
+        try:
+            pool = _get_pg_pool()
+            conn = pool.getconn()
+            if getattr(conn, "closed", 0) != 0:
+                pool.putconn(conn, close=True)
+                conn = pool.getconn()
+            _ensure_pg_schema(conn, schema)
+            cur = conn.cursor()
+            cur.execute(f"SET search_path TO {schema}")
+            return pool, conn
+        except (psycopg2.OperationalError, psycopg2.InterfaceError) as exc:
+            last_exc = exc
+            if pool is not None and conn is not None:
+                try:
+                    pool.putconn(conn, close=True)
+                except Exception:
+                    pass
+            reset_pg_pool()
+            if attempt == 0:
+                time.sleep(0.5)
+                continue
+            break
+    raise last_exc or RuntimeError("PostgreSQL connection unavailable")
+
+
 @contextmanager
-def get_connection() -> Iterator[DbConnection]:
+def get_connection(store_code: str | None = None) -> Iterator[DbConnection]:
+    store = get_store(store_code)
     if is_postgres():
-        pool = _get_pg_pool()
-        conn = pool.getconn()
-        wrapper = DbConnection(conn, True)
+        import psycopg2
+
+        pool = None
+        conn = None
         try:
-            yield wrapper
-            conn.commit()
-        except Exception:
-            conn.rollback()
-            raise
-        finally:
-            pool.putconn(conn)
-    else:
-        DB_PATH.parent.mkdir(parents=True, exist_ok=True)
-        raw = sqlite3.connect(DB_PATH)
-        raw.row_factory = sqlite3.Row
-        raw.execute("PRAGMA foreign_keys = ON")
-        wrapper = DbConnection(raw, False)
-        try:
-            yield wrapper
-        finally:
-            raw.close()
+            pool, conn = _checkout_ready_pg_conn(store.pg_schema)
+        except (psycopg2.OperationalError, psycopg2.InterfaceError) as exc:
+            _mark_postgres_unreachable()
+            if not _fallback_allowed():
+                raise exc
+            pool = None
+            conn = None
+
+        if pool is not None and conn is not None:
+            broken = False
+            wrapper = DbConnection(conn, True, schema=store.pg_schema)
+            try:
+                yield wrapper
+                conn.commit()
+            except (psycopg2.OperationalError, psycopg2.InterfaceError):
+                broken = True
+                _invalidate_postgres_probe()
+                raise
+            except Exception:
+                try:
+                    if getattr(conn, "closed", 0) == 0:
+                        conn.rollback()
+                    else:
+                        broken = True
+                except Exception:
+                    broken = True
+                raise
+            finally:
+                close_conn = broken or getattr(conn, "closed", 0) != 0
+                if not close_conn:
+                    try:
+                        cur = conn.cursor()
+                        cur.execute("SET search_path TO public")
+                        conn.commit()
+                    except Exception:
+                        close_conn = True
+                try:
+                    pool.putconn(conn, close=close_conn)
+                except Exception:
+                    pass
+            return
+
+    raw = _open_sqlite_connection(store)
+    wrapper = DbConnection(raw, False, schema=store.pg_schema)
+    try:
+        yield wrapper
+    finally:
+        raw.close()

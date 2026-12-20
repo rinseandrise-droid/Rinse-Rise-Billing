@@ -406,15 +406,25 @@ const InvoicePdf = (() => {
       align: "center",
     });
 
+    const activeStore = window.__activeStore || null;
+    const storeCode = bill.storeCode || activeStore?.code || "RR001";
+    const storeName = activeStore?.name || (storeCode === "RR002" ? "Risendra, Bangalore" : "Ananth Nagar, Bangalore");
+    const storeAddressLines =
+      Array.isArray(activeStore?.addressLines) && activeStore.addressLines.length
+        ? activeStore.addressLines
+        : storeCode === "RR002"
+          ? ["Risendra, Bangalore"]
+          : SHOP.addressLines;
+
     lineY += 6;
     doc.setFont("helvetica", "normal");
     doc.setFontSize(8);
     doc.setTextColor(...GRAY);
     doc.text(SHOP.tagline, margin + textW / 2, lineY, { align: "center" });
     lineY += 5;
-    doc.text(`Call: ${SHOP.phone}  |  ${SHOP.hours}`, margin + textW / 2, lineY, { align: "center" });
+    doc.text(`Branch: ${storeCode} (${storeName})  |  Call: ${SHOP.phone}  |  ${SHOP.hours}`, margin + textW / 2, lineY, { align: "center" });
     lineY += 5;
-    for (const line of SHOP.addressLines) {
+    for (const line of storeAddressLines) {
       doc.text(line, margin + textW / 2, lineY, { align: "center" });
       lineY += 4;
     }
@@ -434,7 +444,7 @@ const InvoicePdf = (() => {
       doc.text("Scan to review", qrX + QR_SIZE / 2, qrY + QR_SIZE + 6.5, { align: "center" });
     }
 
-    const filename = `RinseRise-Invoice-${bill.billNo || "bill"}.pdf`;
+    const filename = `RinseRise-${storeCode}-Invoice-${bill.billNo || "bill"}.pdf`;
     const blob = doc.output("blob");
     return { blob, filename };
   }

@@ -1540,6 +1540,20 @@
           ]
         }
       ]
+    },
+    {
+      "id": "dyeing",
+      "name": "Dyeing",
+      "categories": [
+        {
+          "name": "MENS",
+          "items": []
+        },
+        {
+          "name": "WOMENS",
+          "items": []
+        }
+      ]
     }
   ]
 }

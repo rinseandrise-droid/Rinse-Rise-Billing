@@ -6,19 +6,27 @@ import json
 from pathlib import Path
 
 from paths import ROOT, data_dir
+from stores import DEFAULT_STORE_CODE, get_active_store_code
 
 DEFAULT_RATES_PATH = ROOT / "data" / "rates.json"
 
 
-def rates_file_path() -> Path:
-    return data_dir() / "rates.json"
+def rates_file_path(store_code: str | None = None) -> Path:
+    code = (store_code or get_active_store_code()).upper()
+    if code == DEFAULT_STORE_CODE:
+        return data_dir() / "rates.json"
+    return data_dir() / f"rates_{code}.json"
 
 
-def _ensure_rates_file() -> Path:
-    path = rates_file_path()
+def _ensure_rates_file(store_code: str | None = None) -> Path:
+    path = rates_file_path(store_code)
     path.parent.mkdir(parents=True, exist_ok=True)
-    if not path.is_file() and DEFAULT_RATES_PATH.is_file():
-        path.write_text(DEFAULT_RATES_PATH.read_text(encoding="utf-8"), encoding="utf-8")
+    if not path.is_file():
+        base_rates = data_dir() / "rates.json"
+        if base_rates.is_file():
+            path.write_text(base_rates.read_text(encoding="utf-8"), encoding="utf-8")
+        elif DEFAULT_RATES_PATH.is_file():
+            path.write_text(DEFAULT_RATES_PATH.read_text(encoding="utf-8"), encoding="utf-8")
     return path
 
 
@@ -58,7 +66,7 @@ def _normalize_rates(data: dict) -> dict:
                 raise ValueError("Each category needs a name.")
 
             raw_items = raw_category.get("items")
-            if not isinstance(raw_items, list) or not raw_items:
+            if not isinstance(raw_items, list) or (not raw_items and service_id != "dyeing"):
                 raise ValueError(f"Category '{category_name}' must have items.")
 
             items: list[dict] = []

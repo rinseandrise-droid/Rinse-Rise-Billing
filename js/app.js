@@ -33,6 +33,11 @@ const els = {
   serviceSelect: $("#serviceSelect"),
   categorySelect: $("#categorySelect"),
   itemSearch: $("#itemSearch"),
+  itemSearchLabel: $("#itemSearchLabel"),
+  customDyeingRow: $("#customDyeingRow"),
+  customClothType: $("#customClothType"),
+  customClothRate: $("#customClothRate"),
+  addCustomClothBtn: $("#addCustomClothBtn"),
   itemResults: $("#itemResults"),
   quickAdd: $("#quickAdd"),
   billItems: $("#billItems"),
@@ -1241,6 +1246,74 @@ function selectService(serviceId, tileId) {
   }
 }
 
+function isCustomClothService(service) {
+  return service?.id === "dyeing";
+}
+
+function syncCustomDyeingFields(service, category) {
+  const isCustom = isCustomClothService(service);
+  if (els.itemSearchLabel) {
+    els.itemSearchLabel.classList.toggle("hidden", isCustom);
+  }
+  if (els.customDyeingRow) {
+    els.customDyeingRow.classList.toggle("hidden", !isCustom);
+  }
+  const enabled = isCustom && Boolean(category);
+  if (els.customClothType) {
+    els.customClothType.disabled = !enabled;
+    if (!enabled) els.customClothType.value = "";
+  }
+  if (els.customClothRate) {
+    els.customClothRate.disabled = !enabled;
+    if (!enabled) els.customClothRate.value = "";
+  }
+  if (els.addCustomClothBtn) {
+    els.addCustomClothBtn.disabled = !enabled;
+  }
+}
+
+function addCustomDyeingItem() {
+  const service = getSelectedService();
+  const category = getSelectedCategory();
+  if (!isCustomClothService(service) || !category) {
+    alert("Please select Dyeing and category (MENS or WOMENS).");
+    return;
+  }
+  const clothType = String(els.customClothType?.value || "").trim();
+  const rate = Number(els.customClothRate?.value || 0);
+  if (!clothType) {
+    alert("Please enter the cloth type.");
+    els.customClothType?.focus();
+    return;
+  }
+  if (!Number.isFinite(rate) || rate <= 0) {
+    alert("Please enter a valid rate.");
+    els.customClothRate?.focus();
+    return;
+  }
+  const key = `${service.id}|${category.name}|${clothType}|${rate}`;
+  const existing = billItems.find((b) => b.key === key);
+  if (existing) {
+    existing.qty = normalizeQty(existing, existing.qty + getQtyStep(existing));
+  } else {
+    billItems.push(
+      enrichBillItem({
+        key,
+        name: clothType,
+        service: service.name,
+        category: category.name,
+        rate: Math.round(rate * 100) / 100,
+        qty: 1,
+        unit: "pc",
+      })
+    );
+  }
+  renderBill();
+  if (els.customClothType) els.customClothType.value = "";
+  if (els.customClothRate) els.customClothRate.value = "";
+  els.customClothType?.focus();
+}
+
 function onServiceChange(syncTile = true) {
   const service = getSelectedService();
   if (syncTile) {
@@ -1254,6 +1327,7 @@ function onServiceChange(syncTile = true) {
   els.itemSearch.disabled = true;
   els.itemResults.classList.add("hidden");
   els.quickAdd.innerHTML = "";
+  syncCustomDyeingFields(service, null);
 
   if (!service) {
     els.categorySelect.disabled = true;
@@ -1278,11 +1352,22 @@ function onServiceChange(syncTile = true) {
 }
 
 function onCategoryChange() {
+  const service = getSelectedService();
   const category = getSelectedCategory();
   els.itemSearch.value = "";
   els.itemResults.classList.add("hidden");
   els.quickAdd.innerHTML = "";
 
+  if (isCustomClothService(service)) {
+    els.itemSearch.disabled = true;
+    syncCustomDyeingFields(service, category);
+    if (category) {
+      els.customClothType?.focus();
+    }
+    return;
+  }
+
+  syncCustomDyeingFields(service, category);
   if (!category) {
     els.itemSearch.disabled = true;
     return;
@@ -1608,6 +1693,7 @@ async function getCustomerProfile(phone) {
 }
 
 async function migrateLocalStorageIfNeeded() {
+  if (API.getStoreCode() !== "RR001") return;
   if (localStorage.getItem("sqlite_migrated") === "1") return;
   try {
     const history = JSON.parse(localStorage.getItem("billHistory") || "[]");
@@ -3024,31 +3110,33 @@ async function refreshWhatsAppStatus() {
   try {
     const status = await API.getWhatsAppStatus();
     const onHosted = isWhatsAppHosted(status);
+    const activeCode = status.storeCode || API.getStoreCode();
+    const phoneSuffix = status.connectedPhone ? ` (${status.connectedPhone})` : "";
     pill.dataset.state = status.ready ? "ready" : status.available ? "waiting" : "offline";
     pill.title = status.ready
-      ? "WhatsApp connected — send bills from any device on this network"
+      ? `WhatsApp connected for ${activeCode}${phoneSuffix} — send bills from this store`
       : isWhatsAppSessionRestoring(status)
-        ? "Restoring saved WhatsApp session — no scan needed"
+        ? `Restoring saved WhatsApp session for ${activeCode} — no scan needed`
         : status.available
           ? whatsAppNeedsQrScan(status)
             ? onHosted
-              ? "Link WhatsApp once — scan QR on the server (one-time)"
-              : "Link WhatsApp once — scan QR (one-time setup)"
+              ? `Link WhatsApp for ${activeCode} — scan QR on the server (one-time)`
+              : `Link WhatsApp for ${activeCode} — scan QR (one-time setup)`
             : onHosted
-              ? "WhatsApp starting on server — wait for session restore"
-              : "WhatsApp starting — saved session restoring"
+              ? `WhatsApp starting on server for ${activeCode} — wait for session restore`
+              : `WhatsApp starting for ${activeCode} — saved session restoring`
           : onHosted
             ? "WhatsApp scanner starting on server — click to open"
             : "WhatsApp bridge not running — restart Start Billing.bat";
     pill.querySelector(".wa-pill-label").textContent = status.ready
-      ? "WhatsApp Ready"
+      ? `WA Ready · ${activeCode}`
       : isWhatsAppSessionRestoring(status)
         ? "Restoring…"
         : status.available
           ? whatsAppNeedsQrScan(status)
-            ? "Link WhatsApp"
+            ? `Link WA · ${activeCode}`
             : (status.startupSeconds || 0) >= 25
-              ? "Tap to Link"
+              ? `Tap to Link · ${activeCode}`
               : "Starting…"
           : onHosted
             ? "Starting Scanner…"
@@ -5625,6 +5713,117 @@ function clearBill() {
   resetBillForm();
 }
 
+function applyActiveStoreUi(store) {
+  if (!store) return;
+  window.__activeStore = store;
+  const badge = document.getElementById("activeStoreBadge");
+  const subtitle = document.getElementById("activeStoreSubtitle");
+  const footerAddr = document.getElementById("footerStoreAddress");
+  const rStoreNote = document.getElementById("rStoreNote");
+  const shortLoc = String(store.name || "").split(",")[0].trim() || store.name;
+  if (badge) badge.textContent = `${store.code} · ${shortLoc}`;
+  if (subtitle) subtitle.textContent = `${store.code} · ${store.name}`;
+  if (footerAddr) footerAddr.textContent = store.address || store.name || "";
+  if (rStoreNote) rStoreNote.textContent = `${store.code} · ${store.name}`;
+  document.title = `Rinse & Rise (${store.code}) — Laundry Billing`;
+}
+
+function showStoreLoginModal() {
+  const overlay = document.getElementById("storeLoginOverlay");
+  const input = document.getElementById("storeLoginInput");
+  const err = document.getElementById("storeLoginError");
+  if (!overlay) return;
+  if (err) {
+    err.textContent = "";
+    err.classList.add("hidden");
+  }
+  overlay.classList.remove("hidden");
+  if (input) {
+    input.value = "";
+    setTimeout(() => input.focus(), 50);
+  }
+}
+
+function hideStoreLoginModal() {
+  document.getElementById("storeLoginOverlay")?.classList.add("hidden");
+}
+
+async function openStoreSession(storeInput, { clearCurrent = false } = {}) {
+  const result = await API.loginStore(storeInput);
+  if (!result?.store) {
+    throw new Error("Could not open store.");
+  }
+  applyActiveStoreUi(result.store);
+  billCounter = Number(result.billCounter) || 1;
+  selectedHistoryId = null;
+  historyEditDraft = null;
+
+  await loadRatesData();
+  populateServices();
+  if (clearCurrent) {
+    resetBillForm();
+    showBillingView();
+  } else {
+    setDefaultDeliveryDateTime();
+    setDefaultPaymentFields();
+    setDefaultServiceModes();
+    renderBill();
+  }
+  updateBillMeta();
+  hideStoreLoginModal();
+  hideAppLoader();
+
+  void refreshOfferSelect().catch((err) => console.warn("Offers unavailable:", err));
+  lastRenderedWhatsAppQr = null;
+  lastRenderedWhatsAppQrGen = 0;
+  void refreshWhatsAppStatus();
+  void (async () => {
+    try {
+      await migrateLocalStorageIfNeeded();
+      await loadBillCounter();
+    } catch (err) {
+      console.warn("Bill counter unavailable:", err);
+      updateBillMeta();
+    }
+  })();
+  void refreshBillHistory().catch((err) => {
+    console.warn("Bill history unavailable:", err);
+    billHistoryCache = [];
+  });
+}
+
+async function handleStoreLoginSubmit(e) {
+  e.preventDefault();
+  const input = document.getElementById("storeLoginInput");
+  const btn = document.getElementById("storeLoginSubmit");
+  const errEl = document.getElementById("storeLoginError");
+  const code = String(input?.value || "").trim().toUpperCase();
+  if (!code) return;
+  if (errEl) {
+    errEl.textContent = "";
+    errEl.classList.add("hidden");
+  }
+  try {
+    await withButtonLoading(btn, async () => {
+      await openStoreSession(code, { clearCurrent: true });
+    }, "Opening…");
+  } catch (err) {
+    if (errEl) {
+      errEl.textContent = err?.message || "Store not found. Enter RR001 or RR002.";
+      errEl.classList.remove("hidden");
+    }
+    input?.focus();
+  }
+}
+
+async function handleStoreSwitchClick() {
+  if (billItems.length > 0 && !confirm("Clear current draft bill and switch store?")) {
+    return;
+  }
+  await API.logoutStore();
+  showStoreLoginModal();
+}
+
 async function init() {
   try {
   try {
@@ -5649,38 +5848,30 @@ async function init() {
     }
   }
 
-  try {
-    await loadRatesData();
-  } catch {
-    alert("Could not load rate card.");
-    return;
-  }
-
   setDefaultDeliveryDateTime();
   setDefaultPaymentFields();
   setDefaultServiceModes();
-  populateServices();
-  renderBill();
   startBillDateClock();
-  updateBillMeta();
 
-  // Show billing UI immediately — history, offers, and counter load in background.
-  hideAppLoader();
-
-  void refreshOfferSelect().catch((err) => console.warn("Offers unavailable:", err));
-  void (async () => {
-    try {
-      await migrateLocalStorageIfNeeded();
-      await loadBillCounter();
-    } catch (err) {
-      console.warn("Bill counter unavailable:", err);
-      updateBillMeta();
-    }
-  })();
-  void refreshBillHistory().catch((err) => {
-    console.warn("Bill history unavailable:", err);
-    billHistoryCache = [];
+  document.getElementById("storeLoginForm")?.addEventListener("submit", handleStoreLoginSubmit);
+  document.getElementById("storeLoginInput")?.addEventListener("input", (e) => {
+    e.target.value = String(e.target.value || "").toUpperCase();
   });
+  document.getElementById("storeSwitchBtn")?.addEventListener("click", handleStoreSwitchClick);
+
+  const savedStore = API.getSavedStoreCode();
+  if (savedStore) {
+    try {
+      await openStoreSession(savedStore);
+    } catch {
+      API.clearStoreCode();
+      hideAppLoader();
+      showStoreLoginModal();
+    }
+  } else {
+    hideAppLoader();
+    showStoreLoginModal();
+  }
 
   els.serviceSelect.addEventListener("change", onServiceChange);
   els.serviceTiles?.querySelectorAll(".service-tile").forEach((tile) => {
@@ -5690,6 +5881,23 @@ async function init() {
   });
   els.categorySelect.addEventListener("change", onCategoryChange);
   els.itemSearch.addEventListener("input", (e) => searchItems(e.target.value));
+  els.addCustomClothBtn?.addEventListener("click", addCustomDyeingItem);
+  els.customClothType?.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      if (els.customClothRate && !String(els.customClothRate.value || "").trim()) {
+        els.customClothRate.focus();
+      } else {
+        addCustomDyeingItem();
+      }
+    }
+  });
+  els.customClothRate?.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      addCustomDyeingItem();
+    }
+  });
   els.discountPercent.addEventListener("input", () => {
     const offer = getSelectedOffer();
     if (offer) {

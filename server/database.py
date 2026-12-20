@@ -15,6 +15,7 @@ from db import (
     get_connection,
     is_postgres,
 )
+from stores import STORES, get_active_store_code, get_store
 
 SQLITE_SCHEMA = """
 CREATE TABLE IF NOT EXISTS settings (
@@ -158,21 +159,58 @@ def normalize_phone_key(phone: str) -> str:
     return digits[-10:] if len(digits) >= 10 else digits
 
 
-_db_ready = False
+_ready_stores: set[tuple[str, str]] = set()
 
 
-def ensure_database() -> None:
-    """Create or migrate tables once per process — not on every API request."""
-    global _db_ready
-    if _db_ready:
+def _sync_store_registry(conn: DbConnection) -> None:
+    if not conn._is_pg:
         return
-    init_db()
-    _db_ready = True
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS public.billing_stores (
+            code TEXT PRIMARY KEY,
+            name TEXT NOT NULL,
+            address TEXT NOT NULL DEFAULT '',
+            phone TEXT NOT NULL DEFAULT '',
+            pg_schema TEXT NOT NULL DEFAULT 'public'
+        )
+        """
+    )
+    for store in STORES.values():
+        conn.execute(
+            """
+            INSERT INTO public.billing_stores (code, name, address, phone, pg_schema)
+            VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT (code) DO UPDATE SET
+                name = EXCLUDED.name,
+                address = EXCLUDED.address,
+                phone = EXCLUDED.phone,
+                pg_schema = EXCLUDED.pg_schema
+            """,
+            (store.code, store.name, store.address, store.phone, store.pg_schema),
+        )
 
 
-def init_db() -> None:
-    with get_connection() as conn:
-        conn.executescript(POSTGRES_SCHEMA if is_postgres() else SQLITE_SCHEMA)
+def ensure_database(store_code: str | None = None) -> None:
+    """Create or migrate tables once per (store, backend) — not on every API request."""
+    store = get_store(store_code)
+    key = (store.code, database_backend_name())
+    if key in _ready_stores:
+        return
+    init_db(store.code)
+
+
+def init_all_stores() -> None:
+    """Initialize schemas/databases for every configured store (RR001, RR002)."""
+    for code in sorted(STORES.keys()):
+        ensure_database(code)
+
+
+def init_db(store_code: str | None = None) -> None:
+    store = get_store(store_code)
+    with get_connection(store.code) as conn:
+        actual_backend = "postgresql" if conn._is_pg else "sqlite"
+        conn.executescript(POSTGRES_SCHEMA if conn._is_pg else SQLITE_SCHEMA)
         if not conn.execute(
             "SELECT 1 FROM settings WHERE key = ?", ("bill_counter",)
         ).fetchone():
@@ -182,15 +220,18 @@ def init_db() -> None:
             )
         _run_schema_migrations(conn)
         _repair_bill_counter(conn)
-        from website_schema import ensure_website_schema
+        if store.code == "RR001" and conn._is_pg:
+            _sync_store_registry(conn)
+            from website_schema import ensure_website_schema
 
-        ensure_website_schema(conn)
+            ensure_website_schema(conn)
         conn.commit()
+        _ready_stores.add((store.code, actual_backend))
 
 
 def _run_schema_migrations(conn: DbConnection) -> None:
     """Add columns that may be missing on older hosted databases."""
-    if is_postgres():
+    if conn._is_pg:
         pg_alters = [
             "ALTER TABLE bills ADD COLUMN IF NOT EXISTS service_mode TEXT NOT NULL DEFAULT 'door-pickup'",
             "ALTER TABLE bills ADD COLUMN IF NOT EXISTS home_service_mode TEXT DEFAULT 'door-pickup'",
@@ -374,11 +415,11 @@ def _starch_qty_for_save(item: dict[str, Any]) -> int:
     return 0
 
 
-_bill_item_columns_cache: dict[str, set[str]] = {}
+_bill_item_columns_cache: dict[tuple[str, str], set[str]] = {}
 
 
 def _bill_item_columns(conn: DbConnection) -> set[str]:
-    cache_key = "pg" if conn._is_pg else "sqlite"
+    cache_key = (get_active_store_code(), "pg" if conn._is_pg else "sqlite")
     cached = _bill_item_columns_cache.get(cache_key)
     if cached is not None:
         return cached
@@ -484,6 +525,7 @@ def row_to_bill(row: Any, items: list[dict[str, Any]]) -> dict[str, Any]:
     keys = _row_keys(row)
     return {
         "id": row["id"],
+        "storeCode": get_active_store_code(),
         "billNo": row["bill_no"],
         "createdAt": row["created_at"],
         "customerName": row["customer_name"] or "",
@@ -609,7 +651,7 @@ def _retry_on_deadlock(func: Callable[[], T], *, attempts: int = 4) -> T:
 
 def _read_bill_counter(conn: DbConnection) -> int:
     sql = "SELECT value FROM settings WHERE key = ?"
-    if is_postgres():
+    if conn._is_pg:
         sql += " FOR UPDATE"
     row = conn.execute(sql, ("bill_counter",)).fetchone()
     if row:
@@ -627,7 +669,7 @@ def upsert_customer(phone: str, name: str, conn: DbConnection) -> str:
         return phone_key
 
     now = utc_now_iso()
-    if is_postgres():
+    if conn._is_pg:
         conn.execute(
             """
             INSERT INTO customers (phone_key, phone, name, profile_created_at, updated_at)
@@ -1226,7 +1268,7 @@ def clear_all_data() -> dict[str, int]:
     from paths import invoice_dir
 
     with get_connection() as conn:
-        if is_postgres():
+        if conn._is_pg:
             conn.execute(
                 "TRUNCATE bill_items, bills, customers, expenditures RESTART IDENTITY CASCADE"
             )

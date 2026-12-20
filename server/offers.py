@@ -8,20 +8,28 @@ from pathlib import Path
 from uuid import uuid4
 
 from paths import ROOT, data_dir
+from stores import DEFAULT_STORE_CODE, get_active_store_code
 
 DEFAULT_OFFERS_PATH = ROOT / "data" / "offers.json"
 DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
 
-def offers_file_path() -> Path:
-    return data_dir() / "offers.json"
+def offers_file_path(store_code: str | None = None) -> Path:
+    code = (store_code or get_active_store_code()).upper()
+    if code == DEFAULT_STORE_CODE:
+        return data_dir() / "offers.json"
+    return data_dir() / f"offers_{code}.json"
 
 
-def _ensure_offers_file() -> Path:
-    path = offers_file_path()
+def _ensure_offers_file(store_code: str | None = None) -> Path:
+    path = offers_file_path(store_code)
     path.parent.mkdir(parents=True, exist_ok=True)
-    if not path.is_file() and DEFAULT_OFFERS_PATH.is_file():
-        path.write_text(DEFAULT_OFFERS_PATH.read_text(encoding="utf-8"), encoding="utf-8")
+    if not path.is_file():
+        base_offers = data_dir() / "offers.json"
+        if base_offers.is_file():
+            path.write_text(base_offers.read_text(encoding="utf-8"), encoding="utf-8")
+        elif DEFAULT_OFFERS_PATH.is_file():
+            path.write_text(DEFAULT_OFFERS_PATH.read_text(encoding="utf-8"), encoding="utf-8")
     return path
 
 

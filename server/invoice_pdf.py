@@ -10,6 +10,7 @@ from zoneinfo import ZoneInfo
 from fpdf import FPDF
 
 from paths import invoice_dir
+from stores import get_store
 
 IST = ZoneInfo("Asia/Kolkata")
 
@@ -221,6 +222,7 @@ def _offer_whatsapp_lines(bill: dict[str, Any]) -> list[str]:
 
 def build_whatsapp_message(bill: dict[str, Any]) -> str:
     bill = normalize_bill_for_pdf(bill)
+    store = get_store(bill.get("storeCode"))
     name = (bill.get("customerName") or "Customer").strip()
     delivery = format_delivery_schedule(bill)
     total = format_currency(bill.get("total", 0))
@@ -229,7 +231,7 @@ def build_whatsapp_message(bill: dict[str, Any]) -> str:
     lines = [
         f"Hi {name},",
         "",
-        "Your invoice from *Rinse & Rise Laundryrite* is attached.",
+        f"Your invoice from *Rinse & Rise Laundryrite ({store.code} - {store.name})* is attached.",
         "",
         f"Bill No: *#{bill_no}*",
         f"Delivery: {delivery}",
@@ -255,7 +257,8 @@ def build_whatsapp_message(bill: dict[str, Any]) -> str:
             "",
             "Thank you for choosing us!",
             "Rinse - Rise - Repeat",
-            f"Call: {SHOP['phone']} | {SHOP['hours']}",
+            f"Store: {store.address}",
+            f"Call: {store.phone} | {store.hours}",
             "",
             "*Leave us a Google Review:*",
             GOOGLE_REVIEW_URL,
@@ -265,12 +268,17 @@ def build_whatsapp_message(bill: dict[str, Any]) -> str:
 
 
 def invoice_filename(bill: dict[str, Any]) -> str:
+    store = get_store(bill.get("storeCode"))
     bill_no = str(bill.get("billNo") or bill.get("id") or "bill")
     safe = "".join(c if c.isalnum() or c in "-_" else "-" for c in bill_no)
-    return f"RinseRise-Invoice-{safe}.pdf"
+    return f"RinseRise-{store.code}-Invoice-{safe}.pdf"
 
 
 class InvoicePDF(FPDF):
+    def __init__(self, *args, store_code: str | None = None, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.store = get_store(store_code)
+
     def footer(self):
         footer_top = self.h - FOOTER_H
         qr_block_w = QR_SIZE + 10 if REVIEW_QR_PATH.is_file() else 0
@@ -295,10 +303,10 @@ class InvoicePDF(FPDF):
 
         line_y += 5
         self.set_xy(MARGIN, line_y)
-        self.cell(text_w, 4, f"Call: {SHOP['phone']}  |  {SHOP['hours']}", align="C")
+        self.cell(text_w, 4, f"Branch: {self.store.code} ({self.store.name})  |  Call: {self.store.phone}  |  {self.store.hours}", align="C")
 
         line_y += 5
-        for addr_line in SHOP["address_lines"]:
+        for addr_line in self.store.address_lines:
             self.set_xy(MARGIN, line_y)
             self.cell(text_w, 4, addr_line, align="C")
             line_y += 4
@@ -490,11 +498,12 @@ def normalize_bill_for_pdf(bill: dict[str, Any]) -> dict[str, Any]:
 
 def generate_invoice_pdf(bill: dict[str, Any], output_path: Path | str | None = None) -> Path:
     bill = normalize_bill_for_pdf(bill)
+    store = get_store(bill.get("storeCode"))
     INVOICE_DIR.mkdir(parents=True, exist_ok=True)
     bill_id = bill.get("id") or "draft"
-    path = Path(output_path) if output_path else INVOICE_DIR / f"bill-{bill_id}.pdf"
+    path = Path(output_path) if output_path else INVOICE_DIR / f"bill-{store.code}-{bill_id}.pdf"
 
-    pdf = InvoicePDF("P", "mm", "A4")
+    pdf = InvoicePDF("P", "mm", "A4", store_code=store.code)
     pdf.set_auto_page_break(auto=True, margin=FOOTER_H + 8)
     pdf.set_margins(MARGIN, MARGIN, MARGIN)
     pdf.add_page()

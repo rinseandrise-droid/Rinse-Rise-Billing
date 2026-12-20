@@ -19,6 +19,7 @@ except ImportError:  # Windows local dev
     fcntl = None  # type: ignore[assignment]
 
 from invoice_pdf import build_whatsapp_message, generate_invoice_pdf, invoice_filename
+from stores import DEFAULT_STORE_CODE, get_active_store_code
 
 ROOT = Path(__file__).resolve().parent.parent
 BRIDGE_DIR = ROOT / "whatsapp-bridge"
@@ -279,14 +280,22 @@ def _bridge_request(
     payload: dict | None = None,
     *,
     timeout: int | None = None,
+    store_code: str | None = None,
 ) -> dict[str, Any]:
+    store = (store_code or get_active_store_code()).strip().upper() or DEFAULT_STORE_CODE
+    headers = {"X-Store-Code": store}
+    req_path = path
     data = None
-    headers = {}
-    if payload is not None:
-        data = json.dumps(payload).encode("utf-8")
+    if method.upper() == "GET":
+        sep = "&" if "?" in req_path else "?"
+        req_path = f"{req_path}{sep}store={store}"
+    elif payload is not None:
+        merged = dict(payload)
+        merged.setdefault("storeCode", store)
+        data = json.dumps(merged).encode("utf-8")
         headers["Content-Type"] = "application/json"
     req = urllib.request.Request(
-        f"{BRIDGE_URL}{path}",
+        f"{BRIDGE_URL}{req_path}",
         data=data,
         headers=headers,
         method=method,
@@ -338,12 +347,14 @@ def get_bridge_status(*, auto_start: bool = False) -> dict[str, Any]:
         status = _bridge_request("/status", timeout=_bridge_status_timeout())
         return {
             "available": True,
+            "storeCode": status.get("storeCode") or get_active_store_code(),
             "ready": bool(status.get("ready")),
             "qr": status.get("qr"),
             "lastError": status.get("lastError"),
             "phase": status.get("phase"),
             "loadingPercent": status.get("loadingPercent"),
             "waState": status.get("waState"),
+            "connectedPhone": status.get("connectedPhone"),
             "authenticatingSeconds": status.get("authenticatingSeconds"),
             "sessionLinked": bool(status.get("sessionLinked")),
             "sessionRestoring": bool(status.get("sessionRestoring")),
@@ -431,14 +442,18 @@ def get_whatsapp_diagnostics() -> dict[str, Any]:
     }
 
 
-def _clear_local_whatsapp_session() -> None:
+def _clear_local_whatsapp_session(store_code: str | None = None) -> None:
     import shutil
 
     from paths import whatsapp_auth_dir
 
+    code = (store_code or get_active_store_code()).strip().upper() or DEFAULT_STORE_CODE
+    client_id = os.environ.get("WHATSAPP_CLIENT_ID", "rinse-rise")
     auth_dir = whatsapp_auth_dir()
-    shutil.rmtree(auth_dir, ignore_errors=True)
-    auth_dir.mkdir(parents=True, exist_ok=True)
+    sub_name = f"baileys-{client_id}" if code == DEFAULT_STORE_CODE else f"baileys-{client_id}-{code.lower()}"
+    target = auth_dir / sub_name
+    shutil.rmtree(target, ignore_errors=True)
+    target.mkdir(parents=True, exist_ok=True)
 
 
 def _request_bridge_restart() -> None:

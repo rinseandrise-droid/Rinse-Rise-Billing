@@ -8,6 +8,7 @@ venv/
 
 # Local database & generated files
 data/rinse_rise.db
+data/rinse_rise_*.db
 data/invoices/
 data/whatsapp-auth/
 data/whatsapp-cache/

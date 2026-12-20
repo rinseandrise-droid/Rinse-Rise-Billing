@@ -1,15 +1,54 @@
 /** API client — all billing data stored in SQLite via Flask backend. */
 
+const STORE_STORAGE_KEY = "rr_active_store";
+
 const API = {
+  getSavedStoreCode() {
+    try {
+      return (sessionStorage.getItem(STORE_STORAGE_KEY) || "").trim().toUpperCase();
+    } catch {
+      return "";
+    }
+  },
+
+  getStoreCode() {
+    return this.getSavedStoreCode() || "RR001";
+  },
+
+  setStoreCode(code) {
+    const normalized = String(code || "").trim().toUpperCase();
+    try {
+      if (normalized) {
+        sessionStorage.setItem(STORE_STORAGE_KEY, normalized);
+      } else {
+        sessionStorage.removeItem(STORE_STORAGE_KEY);
+      }
+    } catch {
+      /* ignore storage errors */
+    }
+  },
+
+  clearStoreCode() {
+    this.setStoreCode("");
+  },
+
   async request(path, options = {}, { retries = 0 } = {}) {
     let lastError = null;
     for (let attempt = 0; attempt <= retries; attempt += 1) {
       try {
         const res = await fetch(path, {
-          headers: { "Content-Type": "application/json", ...options.headers },
+          headers: {
+            "Content-Type": "application/json",
+            "X-Store-Code": this.getStoreCode(),
+            ...options.headers,
+          },
           ...options,
         });
         if (!res.ok) {
+          if (res.status === 503 && attempt < retries) {
+            await new Promise((resolve) => setTimeout(resolve, 900 * (attempt + 1)));
+            continue;
+          }
           const err = await res.json().catch(() => ({}));
           let msg = err.error || `Request failed (${res.status})`;
           if (res.status === 503 && err.code === "database_unavailable") {
@@ -60,6 +99,34 @@ const API = {
 
   live() {
     return this.request("/api/live");
+  },
+
+  getStores() {
+    return this.request("/api/stores");
+  },
+
+  async loginStore(store) {
+    const data = await this.request(
+      "/api/store/login",
+      {
+        method: "POST",
+        body: JSON.stringify({ store }),
+      },
+      { retries: 2 }
+    );
+    if (data?.store?.code) {
+      this.setStoreCode(data.store.code);
+    }
+    return data;
+  },
+
+  async logoutStore() {
+    this.clearStoreCode();
+    try {
+      await this.request("/api/store/logout", { method: "POST", body: JSON.stringify({}) });
+    } catch {
+      /* ignore */
+    }
   },
 
   getBillCounter() {
@@ -235,6 +302,7 @@ const API = {
   async startOfferBroadcast(formData) {
     const res = await fetch("/api/offers/broadcast", {
       method: "POST",
+      headers: { "X-Store-Code": this.getStoreCode() },
       body: formData,
     });
     const data = await res.json().catch(() => ({}));
@@ -247,7 +315,9 @@ const API = {
   },
 
   async fetchBillInvoicePdf(billId) {
-    const res = await fetch(`/api/bills/${billId}/invoice.pdf`);
+    const res = await fetch(`/api/bills/${billId}/invoice.pdf`, {
+      headers: { "X-Store-Code": this.getStoreCode() },
+    });
     if (!res.ok) {
       const err = await res.json().catch(() => ({}));
       throw new Error(err.error || `Could not fetch invoice PDF (${res.status})`);

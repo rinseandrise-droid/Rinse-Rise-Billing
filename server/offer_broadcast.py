@@ -12,6 +12,7 @@ from typing import Any
 
 from database import list_unique_customer_phones
 from paths import offers_dir
+from stores import get_active_store_code, reset_active_store, set_active_store
 from whatsapp_send import get_bridge_status, normalize_whatsapp_phone, send_offer_image_whatsapp
 
 BROADCAST_DELAY_SEC = float(os.environ.get("OFFER_BROADCAST_DELAY_SEC", "4"))
@@ -80,42 +81,49 @@ def start_offer_broadcast(message: str, image_path: Path) -> dict[str, Any]:
         startedAt=time.time(),
     )
 
+    store_code = get_active_store_code()
     thread = threading.Thread(
         target=_run_broadcast,
-        args=(job_id, unique_phones, message, image_path),
+        args=(job_id, unique_phones, message, image_path, store_code),
         daemon=True,
     )
     thread.start()
 
-    return {"jobId": job_id, "total": len(unique_phones), "status": "running"}
+    return {"jobId": job_id, "total": len(unique_phones), "status": "running", "storeCode": store_code}
 
 
-def _run_broadcast(job_id: str, phones: list[str], message: str, image_path: Path) -> None:
+def _run_broadcast(
+    job_id: str, phones: list[str], message: str, image_path: Path, store_code: str = "RR001"
+) -> None:
+    token = set_active_store(store_code)
     failures: list[dict[str, str]] = []
     sent = 0
-    for index, phone in enumerate(phones, start=1):
-        try:
-            result = send_offer_image_whatsapp(phone, message, image_path)
-            if result.get("sent"):
-                sent += 1
-            else:
-                failures.append(
-                    {
-                        "phone": phone,
-                        "error": result.get("error") or result.get("reason") or "send_failed",
-                    }
-                )
-        except Exception as exc:
-            failures.append({"phone": phone, "error": str(exc)})
+    try:
+        for index, phone in enumerate(phones, start=1):
+            try:
+                result = send_offer_image_whatsapp(phone, message, image_path)
+                if result.get("sent"):
+                    sent += 1
+                else:
+                    failures.append(
+                        {
+                            "phone": phone,
+                            "error": result.get("error") or result.get("reason") or "send_failed",
+                        }
+                    )
+            except Exception as exc:
+                failures.append({"phone": phone, "error": str(exc)})
 
-        _set_job(
-            job_id,
-            done=index,
-            sent=sent,
-            failed=len(failures),
-            failures=failures[-20:],
-        )
-        if index < len(phones):
-            time.sleep(BROADCAST_DELAY_SEC)
+            _set_job(
+                job_id,
+                done=index,
+                sent=sent,
+                failed=len(failures),
+                failures=failures[-20:],
+            )
+            if index < len(phones):
+                time.sleep(BROADCAST_DELAY_SEC)
 
-    _set_job(job_id, status="complete", finishedAt=time.time())
+        _set_job(job_id, status="complete", finishedAt=time.time())
+    finally:
+        reset_active_store(token)

@@ -4,7 +4,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>Rinse & Rise — Laundry Billing</title>
-  <link rel="stylesheet" href="css/styles.css?v=202609281">
+  <link rel="stylesheet" href="css/styles.css?v=202612121">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Bebas+Neue&family=Montserrat:wght@400;500;600;700;800&display=swap" rel="stylesheet">
@@ -16,6 +16,26 @@
       <p>Loading billing…</p>
     </div>
   </div>
+  <div id="storeLoginOverlay" class="store-login-overlay hidden" role="dialog" aria-labelledby="storeLoginTitle" aria-modal="true">
+    <div class="store-login-card">
+      <div class="store-login-brand">
+        <img src="assets/logo.png" alt="Rinse & Rise" class="store-login-logo">
+        <div>
+          <h2 id="storeLoginTitle">RINSE &amp; RISE</h2>
+          <p class="store-login-subtitle">Laundryrite Billing Software</p>
+        </div>
+      </div>
+      <form id="storeLoginForm" class="store-login-form">
+        <label class="store-login-label">
+          <span>Store Name</span>
+          <input type="text" id="storeLoginInput" placeholder="Enter RR001 or RR002" autocomplete="off" autocapitalize="characters" required>
+        </label>
+        <p id="storeLoginError" class="store-login-error hidden"></p>
+        <button type="submit" id="storeLoginSubmit" class="btn btn-primary store-login-btn">Open Store</button>
+      </form>
+      <p class="store-login-hint">RR001 — Ananth Nagar, Bangalore &nbsp;•&nbsp; RR002 — Risendra, Bangalore</p>
+    </div>
+  </div>
   <div class="app">
     <!-- Brand Header -->
     <header class="header">
@@ -25,10 +45,14 @@
           <div class="brand-text">
             <h1>RINSE &amp; RISE</h1>
             <span class="brand-tag">LAUNDRYRITE</span>
-            <span class="brand-motto">Rinse · Rise · Repeat</span>
+            <span class="brand-motto" id="activeStoreSubtitle">Rinse · Rise · Repeat</span>
           </div>
         </div>
         <div class="header-actions">
+          <button type="button" class="store-badge-btn" id="storeSwitchBtn" title="Switch store (RR001 / RR002)">
+            <span id="activeStoreBadge">RR001 · Ananth Nagar</span>
+            <span class="store-switch-tag">Switch</span>
+          </button>
           <div class="bill-meta">
             <span class="bill-badge" id="billNo">Bill #0001</span>
             <span id="billDate"></span>
@@ -217,6 +241,10 @@
             <span class="tile-icon">👟</span>
             <span class="tile-label">Shoe Cleaning</span>
           </button>
+          <button type="button" class="service-tile" data-service="dyeing" data-tile="dyeing">
+            <span class="tile-icon">🎨</span>
+            <span class="tile-label">Dyeing</span>
+          </button>
         </div>
 
         <div class="form-row service-row">
@@ -232,10 +260,21 @@
               <option value="">Select category...</option>
             </select>
           </label>
-          <label class="search-label">
+          <label class="search-label" id="itemSearchLabel">
             Search Item
             <input type="text" id="itemSearch" placeholder="Type to search..." disabled>
           </label>
+        </div>
+        <div id="customDyeingRow" class="custom-dyeing-row hidden">
+          <label>
+            Cloth Type
+            <input type="text" id="customClothType" placeholder="Enter cloth type..." autocomplete="off" disabled>
+          </label>
+          <label>
+            Rate (₹)
+            <input type="number" id="customClothRate" placeholder="Rate" min="1" step="1" disabled>
+          </label>
+          <button type="button" class="btn btn-primary custom-dyeing-add-btn" id="addCustomClothBtn" disabled>Add</button>
         </div>
         <div id="itemResults" class="item-results hidden"></div>
         <div class="quick-add" id="quickAdd"></div>
@@ -332,7 +371,7 @@
         </a>
         <span class="footer-hours">9 AM – 9 PM</span>
       </div>
-      <p class="footer-address">Shop No 1, Site No 211, 15th Cross, 4th Main, Ananth Nagar Phase 1, Electronic City, Bangalore 560100</p>
+      <p class="footer-address" id="footerStoreAddress">Shop No 1, Site No 211, 15th Cross, 4th Main, Ananth Nagar Phase 1, Electronic City, Bangalore 560100</p>
     </footer>
     </div>
 
@@ -648,6 +687,7 @@
     </div>
     <p class="receipt-divider">--------------------------------</p>
     <p class="receipt-thanks">Thank you for choosing us!</p>
+    <p class="receipt-note" id="rStoreNote">RR001 · Ananth Nagar, Bangalore</p>
     <p class="receipt-note">Free Pickup &amp; Delivery · 9591506548</p>
     <p class="receipt-note">9 AM – 9 PM · Express 24-Hr Delivery</p>
   </div>
@@ -655,9 +695,9 @@
   <script src="js/vendor/xlsx.full.min.js"></script>
   <script src="js/vendor/jspdf.umd.min.js"></script>
   <script src="js/vendor/jspdf.plugin.autotable.min.js"></script>
-  <script src="js/api.js?v=202609131"></script>
-  <script src="js/invoice-pdf.js?v=20260809"></script>
+  <script src="js/api.js?v=202612181"></script>
+  <script src="js/invoice-pdf.js?v=202612181"></script>
   <script src="js/history-export.js?v=20260809"></script>
-  <script src="js/app.js?v=202609301"></script>
+  <script src="js/app.js?v=202612201"></script>
 </body>
 </html>

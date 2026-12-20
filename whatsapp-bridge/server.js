@@ -1,6 +1,8 @@
 /**
- * Lightweight WhatsApp bridge powered by @whiskeysockets/baileys (no Chromium).
- * Exposes the same HTTP API on localhost for the Flask billing backend.
+ * Lightweight multi-store WhatsApp bridge powered by @whiskeysockets/baileys (no Chromium).
+ * Keeps an independent WhatsApp session per store (RR001, RR002, ...) in one process.
+ * - RR001 uses the legacy directory `baileys-<CLIENT_ID>` so existing linked sessions stay connected.
+ * - RR002 (and other stores) use `baileys-<CLIENT_ID>-<store>`.
  */
 const express = require("express");
 const fs = require("fs");
@@ -19,39 +21,98 @@ const AUTH_DIR = path.resolve(
   process.env.WHATSAPP_AUTH_DIR || path.join(DATA_DIR, "whatsapp-auth")
 );
 const CLIENT_ID = process.env.WHATSAPP_CLIENT_ID || "rinse-rise";
-const BAILEYS_AUTH_DIR = path.join(AUTH_DIR, `baileys-${CLIENT_ID}`);
+const DEFAULT_STORE_CODE = "RR001";
 const LOCK_FILE = path.join(AUTH_DIR, ".bridge.lock");
 const IS_HOSTED = Boolean(process.env.RAILWAY_ENVIRONMENT);
 const SEND_TIMEOUT_MS = Number(process.env.WHATSAPP_SEND_TIMEOUT_MS || 45000);
+const FALLBACK_WA_VERSION = [2, 3000, 1057607588];
 
-const state = {
-  ready: false,
-  qr: null,
-  lastError: null,
-  phase: "booting",
-  loadingPercent: 0,
-  waState: null,
-  authenticatingSince: null,
-  sessionLinked: false,
-  qrGeneration: 0,
-};
-
-let sock = null;
 let baileysMod = null;
 let bridgeStartedAt = Date.now();
-let initInProgress = false;
-let reconnectTimer = null;
-let sendInProgress = false;
-let sendInProgressSince = 0;
-let sendQueue = Promise.resolve();
-let socketGeneration = 0;
-let consecutiveFailures = 0;
 let cachedWaVersion = null;
+const sessions = new Map();
 
-const FALLBACK_WA_VERSION = [2, 3000, 1057607588];
+function normalizeStoreCode(raw) {
+  const cleaned = String(raw || "").trim().toUpperCase().replace(/[^A-Z0-9_-]/g, "");
+  return cleaned || DEFAULT_STORE_CODE;
+}
+
+function extractStoreCode(req) {
+  return normalizeStoreCode(
+    req.headers["x-store-code"] ||
+      req.query?.store ||
+      req.body?.store ||
+      req.body?.storeCode ||
+      DEFAULT_STORE_CODE
+  );
+}
+
+function authDirForStore(storeCode) {
+  const code = normalizeStoreCode(storeCode);
+  if (code === DEFAULT_STORE_CODE) {
+    return path.join(AUTH_DIR, `baileys-${CLIENT_ID}`);
+  }
+  return path.join(AUTH_DIR, `baileys-${CLIENT_ID}-${code.toLowerCase()}`);
+}
+
+function getOrCreateSession(storeCode) {
+  const code = normalizeStoreCode(storeCode);
+  if (sessions.has(code)) return sessions.get(code);
+  const session = {
+    storeCode: code,
+    authDir: authDirForStore(code),
+    startedAt: Date.now(),
+    state: {
+      ready: false,
+      qr: null,
+      lastError: null,
+      phase: "booting",
+      loadingPercent: 0,
+      waState: null,
+      authenticatingSince: null,
+      sessionLinked: false,
+      qrGeneration: 0,
+      connectedPhone: null,
+    },
+    sock: null,
+    initInProgress: false,
+    initStarted: false,
+    reconnectTimer: null,
+    sendInProgress: false,
+    sendInProgressSince: 0,
+    sendQueue: Promise.resolve(),
+    socketGeneration: 0,
+    consecutiveFailures: 0,
+  };
+  sessions.set(code, session);
+  return session;
+}
+
+function extractPhoneFromUser(user) {
+  const raw = String(user?.id || "").trim();
+  if (!raw) return null;
+  const beforeAt = raw.split("@")[0] || "";
+  const digits = beforeAt.split(":")[0].replace(/\D/g, "");
+  return digits || null;
+}
 
 function isValidWaVersion(v) {
   return Array.isArray(v) && v.length === 3 && v.every((n) => Number.isFinite(n));
+}
+
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function withTimeout(promise, ms, label) {
+  return Promise.race([
+    promise,
+    sleep(ms).then(() => {
+      const err = new Error(`${label} timed out after ${Math.round(ms / 1000)}s`);
+      err.code = "TIMEOUT";
+      throw err;
+    }),
+  ]);
 }
 
 async function resolveWaVersion(baileys) {
@@ -88,18 +149,14 @@ async function resolveWaVersion(baileys) {
   return FALLBACK_WA_VERSION;
 }
 
-function sleep(ms) {
-  return new Promise((resolve) => setTimeout(resolve, ms));
-}
-
-function ensureAuthDir() {
+function ensureAuthDir(session) {
   fs.mkdirSync(AUTH_DIR, { recursive: true });
-  fs.mkdirSync(BAILEYS_AUTH_DIR, { recursive: true });
+  fs.mkdirSync(session.authDir, { recursive: true });
 }
 
-function hasSessionLinked() {
+function hasSessionLinked(session) {
   try {
-    const credsPath = path.join(BAILEYS_AUTH_DIR, "creds.json");
+    const credsPath = path.join(session.authDir, "creds.json");
     if (!fs.existsSync(credsPath)) return false;
     const raw = fs.readFileSync(credsPath, "utf8");
     const creds = JSON.parse(raw);
@@ -109,23 +166,24 @@ function hasSessionLinked() {
   }
 }
 
-function wipeBaileysAuth() {
+function wipeBaileysAuth(session) {
   try {
-    fs.rmSync(BAILEYS_AUTH_DIR, {
+    fs.rmSync(session.authDir, {
       recursive: true,
       force: true,
       maxRetries: 3,
       retryDelay: 150,
     });
   } catch (err) {
-    console.warn("[WhatsApp] wipeBaileysAuth:", err.message);
+    console.warn(`[WhatsApp:${session.storeCode}] wipeBaileysAuth:`, err.message);
   }
-  fs.mkdirSync(BAILEYS_AUTH_DIR, { recursive: true });
-  state.sessionLinked = false;
+  fs.mkdirSync(session.authDir, { recursive: true });
+  session.state.sessionLinked = false;
+  session.state.connectedPhone = null;
 }
 
 function acquireSingleInstanceLock() {
-  ensureAuthDir();
+  fs.mkdirSync(AUTH_DIR, { recursive: true });
   try {
     if (fs.existsSync(LOCK_FILE)) {
       const oldPid = Number(fs.readFileSync(LOCK_FILE, "utf8").trim());
@@ -161,38 +219,31 @@ function normalizePhone(phone) {
   return digits;
 }
 
-function clearSendLockIfStale() {
-  if (sendInProgress && sendInProgressSince && Date.now() - sendInProgressSince > 60000) {
-    sendInProgress = false;
-    sendInProgressSince = 0;
+function clearSendLockIfStale(session) {
+  if (
+    session.sendInProgress &&
+    session.sendInProgressSince &&
+    Date.now() - session.sendInProgressSince > 60000
+  ) {
+    session.sendInProgress = false;
+    session.sendInProgressSince = 0;
   }
 }
 
-function withSendLock(fn) {
+function withSendLock(session, fn) {
   const run = async () => {
-    sendInProgress = true;
-    sendInProgressSince = Date.now();
+    session.sendInProgress = true;
+    session.sendInProgressSince = Date.now();
     try {
       return await fn();
     } finally {
-      sendInProgress = false;
-      sendInProgressSince = 0;
+      session.sendInProgress = false;
+      session.sendInProgressSince = 0;
     }
   };
-  const next = sendQueue.then(run, run);
-  sendQueue = next.catch(() => {});
+  const next = session.sendQueue.then(run, run);
+  session.sendQueue = next.catch(() => {});
   return next;
-}
-
-function withTimeout(promise, ms, label) {
-  return Promise.race([
-    promise,
-    sleep(ms).then(() => {
-      const err = new Error(`${label} timed out after ${Math.round(ms / 1000)}s`);
-      err.code = "TIMEOUT";
-      throw err;
-    }),
-  ]);
 }
 
 async function getBaileys() {
@@ -202,59 +253,63 @@ async function getBaileys() {
   return baileysMod;
 }
 
-function closeCurrentSocket() {
-  if (!sock) return;
+function closeSessionSocket(session) {
+  if (!session.sock) return;
   try {
-    sock.ev.removeAllListeners();
-    sock.end(undefined);
+    session.sock.ev.removeAllListeners();
+    session.sock.end(undefined);
   } catch {
     /* ignore */
   }
-  sock = null;
+  session.sock = null;
 }
 
-function scheduleReconnect(delayMs = 2000) {
-  clearTimeout(reconnectTimer);
-  const myGen = socketGeneration;
-  reconnectTimer = setTimeout(() => {
-    if (myGen !== socketGeneration) return;
-    void initializeClient({ fresh: false }).catch((err) => {
-      console.error("[WhatsApp] Reconnect failed:", err.message);
+function scheduleReconnect(session, delayMs = 2000) {
+  clearTimeout(session.reconnectTimer);
+  const myGen = session.socketGeneration;
+  session.reconnectTimer = setTimeout(() => {
+    if (myGen !== session.socketGeneration) return;
+    void initializeSession(session, { fresh: false }).catch((err) => {
+      console.error(`[WhatsApp:${session.storeCode}] Reconnect failed:`, err.message);
     });
   }, delayMs);
 }
 
-async function initializeClient({ fresh = false } = {}) {
-  const myGen = ++socketGeneration;
-  clearTimeout(reconnectTimer);
+async function initializeSession(session, { fresh = false } = {}) {
+  const myGen = ++session.socketGeneration;
+  clearTimeout(session.reconnectTimer);
+  session.initStarted = true;
 
   if (fresh) {
-    // Allow Reset Connection to interrupt an in-flight setup cleanly.
-    consecutiveFailures = 0;
+    session.consecutiveFailures = 0;
     cachedWaVersion = null;
-    initInProgress = false;
-  } else if (initInProgress) {
+    session.initInProgress = false;
+    session.startedAt = Date.now();
+  } else if (session.initInProgress) {
     return;
   }
-  initInProgress = true;
+  session.initInProgress = true;
+
+  const { state, storeCode } = session;
 
   try {
-    ensureAuthDir();
-    closeCurrentSocket();
+    ensureAuthDir(session);
+    closeSessionSocket(session);
 
     if (fresh) {
-      wipeBaileysAuth();
+      wipeBaileysAuth(session);
     }
 
-    const linked = hasSessionLinked();
+    const linked = hasSessionLinked(session);
     state.ready = false;
     state.qr = null;
     if (fresh) state.qrGeneration = 0;
     state.sessionLinked = linked;
+    state.connectedPhone = null;
     state.phase = linked ? "restoring" : "starting";
     state.lastError = linked
-      ? "Restoring saved WhatsApp session — no scan needed if already linked."
-      : "Starting WhatsApp connection — QR code will appear in a few seconds.";
+      ? `Restoring saved WhatsApp session for ${storeCode} — no scan needed if already linked.`
+      : `Starting WhatsApp connection for ${storeCode} — QR code will appear in a few seconds.`;
     state.waState = null;
 
     const baileys = await getBaileys();
@@ -265,32 +320,32 @@ async function initializeClient({ fresh = false } = {}) {
       Browsers,
     } = baileys;
 
-    const { state: authState, saveCreds } = await useMultiFileAuthState(BAILEYS_AUTH_DIR);
+    const { state: authState, saveCreds } = await useMultiFileAuthState(session.authDir);
     const version = await resolveWaVersion(baileys);
 
-    if (myGen !== socketGeneration) return;
+    if (myGen !== session.socketGeneration) return;
 
     const waSock = makeWASocket({
       auth: authState,
       version,
       logger: pino({ level: "silent" }),
-      browser: Browsers.ubuntu("Chrome"),
+      browser: Browsers.ubuntu(`Rinse & Rise ${storeCode}`),
       printQRInTerminal: false,
       syncFullHistory: false,
       markOnlineOnConnect: false,
       connectTimeoutMs: 30000,
     });
 
-    sock = waSock;
+    session.sock = waSock;
 
     waSock.ev.on("creds.update", saveCreds);
 
     waSock.ev.on("connection.update", async (update) => {
-      if (myGen !== socketGeneration) return;
+      if (myGen !== session.socketGeneration) return;
       const { connection, lastDisconnect, qr } = update;
 
       if (qr) {
-        consecutiveFailures = 0;
+        session.consecutiveFailures = 0;
         try {
           state.qr = await QRCode.toDataURL(qr, {
             margin: 2,
@@ -301,11 +356,12 @@ async function initializeClient({ fresh = false } = {}) {
           state.phase = "qr";
           state.ready = false;
           state.sessionLinked = false;
+          state.connectedPhone = null;
           state.lastError = null;
-          console.log(`[WhatsApp] QR ready (#${state.qrGeneration}) — scan in billing app.`);
+          console.log(`[WhatsApp:${storeCode}] QR ready (#${state.qrGeneration}) — scan in billing app.`);
         } catch (err) {
           state.lastError = "Could not render QR code.";
-          console.error("[WhatsApp] QR render error:", err.message);
+          console.error(`[WhatsApp:${storeCode}] QR render error:`, err.message);
         }
       }
 
@@ -316,82 +372,89 @@ async function initializeClient({ fresh = false } = {}) {
       }
 
       if (connection === "open") {
-        consecutiveFailures = 0;
+        session.consecutiveFailures = 0;
         state.ready = true;
         state.phase = "ready";
         state.qr = null;
         state.lastError = null;
         state.sessionLinked = true;
+        state.connectedPhone = extractPhoneFromUser(waSock.user);
         state.authenticatingSince = null;
         state.waState = "CONNECTED";
-        console.log("[WhatsApp] Connected and ready to send invoices (Baileys).");
+        console.log(
+          `[WhatsApp:${storeCode}] Connected and ready${state.connectedPhone ? ` (${state.connectedPhone})` : ""}.`
+        );
       }
 
       if (connection === "close") {
         state.ready = false;
         state.waState = "DISCONNECTED";
+        state.connectedPhone = null;
         const statusCode = lastDisconnect?.error?.output?.statusCode;
         const reasonMsg = lastDisconnect?.error?.message || "Connection closed";
-        console.warn(`[WhatsApp] Connection closed (${statusCode || "unknown"}): ${reasonMsg}`);
+        console.warn(`[WhatsApp:${storeCode}] Connection closed (${statusCode || "unknown"}): ${reasonMsg}`);
 
         if (
           statusCode === DisconnectReason.loggedOut ||
           statusCode === 401 ||
           statusCode === DisconnectReason.badSession
         ) {
-          consecutiveFailures = 0;
-          console.warn("[WhatsApp] Session logged out or invalid — clearing for fresh QR.");
-          wipeBaileysAuth();
+          session.consecutiveFailures = 0;
+          console.warn(`[WhatsApp:${storeCode}] Session logged out or invalid — clearing for fresh QR.`);
+          wipeBaileysAuth(session);
           state.phase = "starting";
-          state.lastError = "WhatsApp session expired — generating a new QR code…";
-          scheduleReconnect(500);
+          state.lastError = `WhatsApp session for ${storeCode} expired — generating a new QR code…`;
+          scheduleReconnect(session, 500);
           return;
         }
 
-        consecutiveFailures += 1;
+        session.consecutiveFailures += 1;
         if (statusCode === 405) {
           cachedWaVersion = null;
-          if (!hasSessionLinked() && consecutiveFailures >= 2) {
-            wipeBaileysAuth();
+          if (!hasSessionLinked(session) && session.consecutiveFailures >= 2) {
+            wipeBaileysAuth(session);
           }
         }
 
         const isRestart = statusCode === DisconnectReason.restartRequired;
-        const delay = isRestart ? 400 : Math.min(30000, 2000 * Math.pow(2, Math.min(consecutiveFailures - 1, 4)));
+        const delay = isRestart
+          ? 400
+          : Math.min(30000, 2000 * Math.pow(2, Math.min(session.consecutiveFailures - 1, 4)));
         state.phase = state.sessionLinked ? "restoring" : "starting";
         state.lastError =
-          consecutiveFailures >= 3 && statusCode
+          session.consecutiveFailures >= 3 && statusCode
             ? `WhatsApp connection interrupted (code ${statusCode}: ${reasonMsg}) — retrying… Click Reset Connection if QR does not appear.`
-            : "Reconnecting to WhatsApp…";
-        scheduleReconnect(delay);
+            : `Reconnecting to WhatsApp (${storeCode})…`;
+        scheduleReconnect(session, delay);
       }
     });
   } catch (err) {
     state.phase = "error";
-    state.lastError = `WhatsApp failed to start: ${err.message}`;
-    console.error("[WhatsApp] initializeClient error:", err);
+    state.lastError = `WhatsApp failed to start (${storeCode}): ${err.message}`;
+    console.error(`[WhatsApp:${storeCode}] initializeSession error:`, err);
   } finally {
-    if (myGen === socketGeneration) {
-      initInProgress = false;
+    if (myGen === session.socketGeneration) {
+      session.initInProgress = false;
     }
   }
 }
 
-async function resetSession() {
-  clearTimeout(reconnectTimer);
-  state.ready = false;
-  state.qr = null;
-  state.qrGeneration = 0;
-  state.lastError = null;
-  state.phase = "starting";
-  state.loadingPercent = 0;
-  await initializeClient({ fresh: true });
+async function resetSession(session) {
+  clearTimeout(session.reconnectTimer);
+  session.state.ready = false;
+  session.state.qr = null;
+  session.state.qrGeneration = 0;
+  session.state.lastError = null;
+  session.state.phase = "starting";
+  session.state.loadingPercent = 0;
+  session.state.connectedPhone = null;
+  await initializeSession(session, { fresh: true });
 }
 
-async function resolveTargetJid(digits) {
-  if (!sock) throw new Error("WhatsApp not connected.");
+async function resolveTargetJid(session, digits) {
+  if (!session.sock) throw new Error(`WhatsApp not connected for ${session.storeCode}.`);
   try {
-    const results = await withTimeout(sock.onWhatsApp(digits), 5000, "onWhatsApp");
+    const results = await withTimeout(session.sock.onWhatsApp(digits), 5000, "onWhatsApp");
     if (Array.isArray(results) && results.length > 0) {
       const entry = results[0];
       if (entry && entry.exists === false) {
@@ -405,34 +468,23 @@ async function resolveTargetJid(digits) {
     }
   } catch (err) {
     if (err.code === "NOT_ON_WHATSAPP") throw err;
-    console.warn("[WhatsApp] onWhatsApp check skipped:", err.message);
+    console.warn(`[WhatsApp:${session.storeCode}] onWhatsApp check skipped:`, err.message);
   }
   return `${digits}@s.whatsapp.net`;
 }
 
-app.get("/health", (_req, res) => {
-  clearSendLockIfStale();
-  res.json({
-    ok: true,
-    ready: state.ready,
-    phase: state.phase,
-    qr: Boolean(state.qr),
-    sessionLinked: state.sessionLinked || hasSessionLinked(),
-    sendInProgress,
-    startupSeconds: Math.max(0, Math.floor((Date.now() - bridgeStartedAt) / 1000)),
-  });
-});
-
-app.get("/status", (_req, res) => {
-  clearSendLockIfStale();
-  const linked = state.sessionLinked || hasSessionLinked();
+function buildStatusPayload(session) {
+  clearSendLockIfStale(session);
+  const { state } = session;
+  const linked = state.sessionLinked || hasSessionLinked(session);
   const restoring =
     linked &&
     !state.ready &&
     !state.qr &&
     ["starting", "restoring", "connecting"].includes(state.phase);
-  const startupSeconds = Math.max(0, Math.floor((Date.now() - bridgeStartedAt) / 1000));
-  res.json({
+  const startupSeconds = Math.max(0, Math.floor((Date.now() - session.startedAt) / 1000));
+  return {
+    storeCode: session.storeCode,
     ready: state.ready,
     qr: state.qr,
     lastError: state.lastError,
@@ -440,177 +492,179 @@ app.get("/status", (_req, res) => {
     loadingPercent: state.loadingPercent,
     recovering: false,
     waState: state.waState,
+    connectedPhone: state.connectedPhone,
     authenticatingSeconds: 0,
     startupSeconds,
     sessionLinked: linked,
     sessionRestoring: restoring,
     qrGeneration: state.qrGeneration,
-    sendInProgress,
-    sendBusyForSec: sendInProgressSince
-      ? Math.max(0, Math.floor((Date.now() - sendInProgressSince) / 1000))
+    sendInProgress: session.sendInProgress,
+    sendBusyForSec: session.sendInProgressSince
+      ? Math.max(0, Math.floor((Date.now() - session.sendInProgressSince) / 1000))
       : 0,
     hosted: IS_HOSTED,
+  };
+}
+
+function ensureSessionStarted(session) {
+  if (!session.initStarted && !session.initInProgress) {
+    void initializeSession(session, { fresh: false }).catch((err) => {
+      console.error(`[WhatsApp:${session.storeCode}] Lazy init failed:`, err.message);
+    });
+  }
+}
+
+app.get("/health", (req, res) => {
+  const session = getOrCreateSession(extractStoreCode(req));
+  clearSendLockIfStale(session);
+  const summary = {};
+  for (const [code, s] of sessions.entries()) {
+    summary[code] = {
+      ready: s.state.ready,
+      phase: s.state.phase,
+      qr: Boolean(s.state.qr),
+      sessionLinked: s.state.sessionLinked || hasSessionLinked(s),
+      connectedPhone: s.state.connectedPhone,
+    };
+  }
+  res.json({
+    ok: true,
+    storeCode: session.storeCode,
+    ready: session.state.ready,
+    phase: session.state.phase,
+    qr: Boolean(session.state.qr),
+    sessionLinked: session.state.sessionLinked || hasSessionLinked(session),
+    connectedPhone: session.state.connectedPhone,
+    sendInProgress: session.sendInProgress,
+    startupSeconds: Math.max(0, Math.floor((Date.now() - bridgeStartedAt) / 1000)),
+    sessions: summary,
   });
 });
 
-app.post("/reset", async (_req, res) => {
+app.get("/status", (req, res) => {
+  const session = getOrCreateSession(extractStoreCode(req));
+  ensureSessionStarted(session);
+  res.json(buildStatusPayload(session));
+});
+
+app.post("/reset", async (req, res) => {
+  const session = getOrCreateSession(extractStoreCode(req));
   try {
-    await resetSession();
-    res.json({ ok: true });
+    await resetSession(session);
+    res.json({ ok: true, storeCode: session.storeCode });
   } catch (err) {
-    console.error("[WhatsApp] Reset failed:", err);
-    res.status(500).json({ error: err.message || "Reset failed." });
+    console.error(`[WhatsApp:${session.storeCode}] Reset failed:`, err);
+    res.status(500).json({ error: err.message || "Reset failed.", storeCode: session.storeCode });
   }
 });
 
-app.post("/send", async (req, res) => {
+async function handleSendRequest(req, res, sendFn) {
+  const session = getOrCreateSession(extractStoreCode(req));
+  ensureSessionStarted(session);
   try {
-    const result = await withSendLock(async () => {
-      if (!state.ready || !sock) {
+    const result = await withSendLock(session, async () => {
+      if (!session.state.ready || !session.sock) {
         return {
           status: 503,
           body: {
-            error: "WhatsApp not connected. Scan QR code in billing app.",
+            error: `WhatsApp not connected for ${session.storeCode}. Scan QR code in billing app.`,
             needsReconnect: true,
+            storeCode: session.storeCode,
           },
         };
       }
-
-      const { phone, message, pdfPath, filename } = req.body || {};
-      const digits = normalizePhone(phone);
-      if (digits.length < 11) {
-        return { status: 400, body: { error: "Invalid phone number." } };
-      }
-
-      const filePath = path.resolve(String(pdfPath || ""));
-      if (!filePath || !fs.existsSync(filePath)) {
-        return { status: 400, body: { error: "Invoice PDF file not found." } };
-      }
-
-      const jid = await resolveTargetJid(digits);
-      const pdfBuffer = fs.readFileSync(filePath);
-      const docName = filename || path.basename(filePath);
-      const caption = String(message || "").trim() || "Your invoice from Rinse & Rise Laundryrite is attached.";
-
-      await withTimeout(
-        sock.sendMessage(jid, {
-          document: pdfBuffer,
-          mimetype: "application/pdf",
-          fileName: docName,
-          caption,
-        }),
-        SEND_TIMEOUT_MS,
-        "PDF send"
-      );
-
-      console.log(`[WhatsApp] Bill PDF sent to ${digits.slice(-10)} (${docName})`);
-      return { status: 200, body: { ok: true, verified: true } };
+      return await sendFn(session);
     });
-
     return res.status(result.status).json(result.body);
   } catch (err) {
     if (err.code === "NOT_ON_WHATSAPP") {
-      return res.status(400).json({ error: err.message });
+      return res.status(400).json({ error: err.message, storeCode: session.storeCode });
     }
-    console.error("[WhatsApp] Send failed:", err.message);
+    console.error(`[WhatsApp:${session.storeCode}] Send failed:`, err.message);
     return res.status(500).json({
       error: err.message || "Failed to send on WhatsApp.",
-      needsReconnect: !state.ready,
+      needsReconnect: !session.state.ready,
+      storeCode: session.storeCode,
     });
   }
-});
+}
 
-app.post("/send-image", async (req, res) => {
-  try {
-    const result = await withSendLock(async () => {
-      if (!state.ready || !sock) {
-        return {
-          status: 503,
-          body: {
-            error: "WhatsApp not connected. Scan QR code in billing app.",
-            needsReconnect: true,
-          },
-        };
-      }
-
-      const { phone, message, imagePath } = req.body || {};
-      const digits = normalizePhone(phone);
-      if (digits.length < 11) {
-        return { status: 400, body: { error: "Invalid phone number." } };
-      }
-
-      const filePath = path.resolve(String(imagePath || ""));
-      if (!filePath || !fs.existsSync(filePath)) {
-        return { status: 400, body: { error: "Offer image file not found." } };
-      }
-
-      const jid = await resolveTargetJid(digits);
-      const imgBuffer = fs.readFileSync(filePath);
-      await withTimeout(
-        sock.sendMessage(jid, {
-          image: imgBuffer,
-          caption: String(message || ""),
-        }),
-        SEND_TIMEOUT_MS,
-        "Image send"
-      );
-
-      return { status: 200, body: { ok: true } };
-    });
-
-    return res.status(result.status).json(result.body);
-  } catch (err) {
-    if (err.code === "NOT_ON_WHATSAPP") {
-      return res.status(400).json({ error: err.message });
+app.post("/send", (req, res) =>
+  handleSendRequest(req, res, async (session) => {
+    const { phone, message, pdfPath, filename } = req.body || {};
+    const digits = normalizePhone(phone);
+    if (digits.length < 11) {
+      return { status: 400, body: { error: "Invalid phone number." } };
     }
-    console.error("[WhatsApp] Image send failed:", err.message);
-    return res.status(500).json({ error: err.message || "Failed to send image on WhatsApp." });
-  }
-});
-
-app.post("/send-text", async (req, res) => {
-  try {
-    const result = await withSendLock(async () => {
-      if (!state.ready || !sock) {
-        return {
-          status: 503,
-          body: {
-            error: "WhatsApp not connected. Scan QR code in billing app.",
-            needsReconnect: true,
-          },
-        };
-      }
-
-      const { phone, message } = req.body || {};
-      const digits = normalizePhone(phone);
-      if (digits.length < 11) {
-        return { status: 400, body: { error: "Invalid phone number." } };
-      }
-
-      const text = String(message || "").trim();
-      if (!text) {
-        return { status: 400, body: { error: "Message text is required." } };
-      }
-
-      const jid = await resolveTargetJid(digits);
-      await withTimeout(
-        sock.sendMessage(jid, { text }),
-        SEND_TIMEOUT_MS,
-        "Text send"
-      );
-
-      return { status: 200, body: { ok: true } };
-    });
-
-    return res.status(result.status).json(result.body);
-  } catch (err) {
-    if (err.code === "NOT_ON_WHATSAPP") {
-      return res.status(400).json({ error: err.message });
+    const filePath = path.resolve(String(pdfPath || ""));
+    if (!filePath || !fs.existsSync(filePath)) {
+      return { status: 400, body: { error: "Invoice PDF file not found." } };
     }
-    console.error("[WhatsApp] Text send failed:", err.message);
-    return res.status(500).json({ error: err.message || "Failed to send message on WhatsApp." });
-  }
-});
+    const jid = await resolveTargetJid(session, digits);
+    const pdfBuffer = fs.readFileSync(filePath);
+    const docName = filename || path.basename(filePath);
+    const caption =
+      String(message || "").trim() || "Your invoice from Rinse & Rise Laundryrite is attached.";
+    await withTimeout(
+      session.sock.sendMessage(jid, {
+        document: pdfBuffer,
+        mimetype: "application/pdf",
+        fileName: docName,
+        caption,
+      }),
+      SEND_TIMEOUT_MS,
+      "PDF send"
+    );
+    console.log(`[WhatsApp:${session.storeCode}] Bill PDF sent to ${digits.slice(-10)} (${docName})`);
+    return { status: 200, body: { ok: true, verified: true, storeCode: session.storeCode } };
+  })
+);
+
+app.post("/send-image", (req, res) =>
+  handleSendRequest(req, res, async (session) => {
+    const { phone, message, imagePath } = req.body || {};
+    const digits = normalizePhone(phone);
+    if (digits.length < 11) {
+      return { status: 400, body: { error: "Invalid phone number." } };
+    }
+    const filePath = path.resolve(String(imagePath || ""));
+    if (!filePath || !fs.existsSync(filePath)) {
+      return { status: 400, body: { error: "Offer image file not found." } };
+    }
+    const jid = await resolveTargetJid(session, digits);
+    const imgBuffer = fs.readFileSync(filePath);
+    await withTimeout(
+      session.sock.sendMessage(jid, {
+        image: imgBuffer,
+        caption: String(message || ""),
+      }),
+      SEND_TIMEOUT_MS,
+      "Image send"
+    );
+    return { status: 200, body: { ok: true, storeCode: session.storeCode } };
+  })
+);
+
+app.post("/send-text", (req, res) =>
+  handleSendRequest(req, res, async (session) => {
+    const { phone, message } = req.body || {};
+    const digits = normalizePhone(phone);
+    if (digits.length < 11) {
+      return { status: 400, body: { error: "Invalid phone number." } };
+    }
+    const text = String(message || "").trim();
+    if (!text) {
+      return { status: 400, body: { error: "Message text is required." } };
+    }
+    const jid = await resolveTargetJid(session, digits);
+    await withTimeout(
+      session.sock.sendMessage(jid, { text }),
+      SEND_TIMEOUT_MS,
+      "Text send"
+    );
+    return { status: 200, body: { ok: true, storeCode: session.storeCode } };
+  })
+);
 
 const server = app.listen(PORT, "127.0.0.1", () => {
   acquireSingleInstanceLock();
@@ -625,8 +679,10 @@ const server = app.listen(PORT, "127.0.0.1", () => {
   process.on("exit", releaseSingleInstanceLock);
 
   bridgeStartedAt = Date.now();
-  console.log(`[WhatsApp] Baileys bridge HTTP ready on http://127.0.0.1:${PORT}`);
-  void initializeClient({ fresh: false });
+  console.log(`[WhatsApp] Multi-store Baileys bridge ready on http://127.0.0.1:${PORT}`);
+  // Auto-boot RR001 immediately; additional stores (e.g. RR002) boot lazily on first request.
+  const rr001 = getOrCreateSession(DEFAULT_STORE_CODE);
+  void initializeSession(rr001, { fresh: false });
 });
 
 server.on("error", (err) => {

@@ -7,7 +7,7 @@ import threading
 from pathlib import Path
 
 from dotenv import load_dotenv
-from flask import Flask, jsonify, request, send_from_directory, send_file
+from flask import Flask, g, jsonify, request, send_from_directory, send_file
 
 ROOT = Path(__file__).resolve().parent.parent
 load_dotenv(ROOT / ".env")
@@ -33,6 +33,7 @@ from database import (
     get_customer_favorite,
     get_overall_stats,
     get_profit_loss_summary,
+    init_all_stores,
     init_db,
     list_unique_customer_phones,
     migrate_from_local,
@@ -43,6 +44,16 @@ from database import (
     update_bill,
     update_bill_status,
     mark_bill_sent_via,
+)
+from stores import (
+    DEFAULT_STORE_CODE,
+    STORE_COOKIE_NAME,
+    get_active_store_code,
+    get_store,
+    list_stores,
+    reset_active_store,
+    resolve_store_input,
+    set_active_store,
 )
 from invoice_pdf import build_whatsapp_message, generate_invoice_pdf, invoice_filename
 from offer_broadcast import get_broadcast_job, save_offer_image, start_offer_broadcast
@@ -74,17 +85,24 @@ _DB_API_PREFIXES = (
     "/api/reports",
     "/api/migrate",
     "/api/offers",
+    "/api/store",
 )
 
 
 def _friendly_db_error(exc: Exception) -> str:
     msg = str(exc)
-    if "postgres.railway.internal" in msg and "could not translate host name" in msg.lower():
+    low = msg.lower()
+    if "postgres.railway.internal" in msg and "could not translate host name" in low:
         return (
             "PostgreSQL internal URL is not reachable. "
             "Open Railway → Rinse-RiseBilling → Variables → Raw Editor and use only the public URL: "
             "DATABASE_URL=${{Postgres.DATABASE_PUBLIC_URL}} "
             "(remove any DATABASE_URL that uses postgres.railway.internal), then redeploy."
+        )
+    if "could not translate host name" in low or "name or service not known" in low or "no such host is known" in low:
+        return (
+            "Cannot reach Railway database (DNS/internet disconnected). "
+            "Please check your Wi-Fi or hotspot internet connection and click Open Store again."
         )
     if "deadlock detected" in msg.lower():
         return (
@@ -100,14 +118,31 @@ def _friendly_db_error(exc: Exception) -> str:
 
 @app.before_request
 def prepare_database():
+    store_hint = (
+        request.headers.get("X-Store-Code")
+        or request.args.get("store")
+        or request.cookies.get(STORE_COOKIE_NAME)
+        or DEFAULT_STORE_CODE
+    )
+    g._store_token = set_active_store(store_hint)
     if request.method == "OPTIONS":
+        return None
+    if request.path in ("/api/stores", "/api/store/login", "/api/store/logout"):
         return None
     if not any(request.path.startswith(prefix) for prefix in _DB_API_PREFIXES):
         return None
     try:
-        ensure_database()
+        ensure_database(get_active_store_code())
     except Exception as exc:
         return jsonify({"error": _friendly_db_error(exc), "code": "database_unavailable"}), 503
+
+
+@app.teardown_request
+def cleanup_store_context(_exc):
+    token = getattr(g, "_store_token", None)
+    if token is not None:
+        reset_active_store(token)
+        g._store_token = None
 
 
 @app.errorhandler(Exception)
@@ -123,9 +158,45 @@ def handle_api_error(exc):
 @app.after_request
 def add_cors(response):
     response.headers["Access-Control-Allow-Origin"] = "*"
-    response.headers["Access-Control-Allow-Headers"] = "Content-Type"
+    response.headers["Access-Control-Allow-Headers"] = "Content-Type, X-Store-Code"
     response.headers["Access-Control-Allow-Methods"] = "GET, POST, PUT, PATCH, DELETE, OPTIONS"
     return response
+
+
+@app.route("/api/stores", methods=["GET"])
+def api_list_stores():
+    active = get_store()
+    return jsonify({"stores": list_stores(), "activeStore": active.to_dict()})
+
+
+@app.route("/api/store/login", methods=["POST"])
+def api_store_login():
+    data = request.get_json(force=True, silent=True) or {}
+    raw_store = data.get("store") or data.get("code") or data.get("storeCode") or ""
+    try:
+        store = resolve_store_input(str(raw_store))
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
+
+    token = set_active_store(store.code)
+    try:
+        ensure_database(store.code)
+        counter = get_bill_counter()
+    except Exception as exc:
+        reset_active_store(token)
+        return jsonify({"error": _friendly_db_error(exc), "code": "database_unavailable"}), 503
+    reset_active_store(token)
+
+    resp = jsonify({"ok": True, "store": store.to_dict(), "billCounter": counter})
+    resp.set_cookie(STORE_COOKIE_NAME, store.code, samesite="Lax", path="/")
+    return resp
+
+
+@app.route("/api/store/logout", methods=["POST"])
+def api_store_logout():
+    resp = jsonify({"ok": True})
+    resp.delete_cookie(STORE_COOKIE_NAME, path="/")
+    return resp
 
 
 @app.route("/")
@@ -548,8 +619,8 @@ def bootstrap_app() -> None:
             print(f"  → {step}")
     ensure_data_dirs()
     try:
-        ensure_database()
-        print(f"Rinse & Rise Billing — {config['backend']} database ready")
+        init_all_stores()
+        print(f"Rinse & Rise Billing — {config['backend']} database ready (RR001 + RR002)")
         if config.get("postgresEnvVar"):
             print(f"PostgreSQL connected via {config['postgresEnvVar']}")
         persist = persistence_status()
@@ -574,7 +645,7 @@ bootstrap_app()
 
 
 if __name__ == "__main__":
-    init_db()
+    init_all_stores()
     backend = database_backend_name()
     print(f"Rinse & Rise Billing — {backend} database ready (dev server)")
     print("API routes: bills, invoice PDF, WhatsApp send")
