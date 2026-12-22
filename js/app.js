@@ -241,9 +241,24 @@ async function withButtonLoading(btn, work, label = "Please wait…") {
 const IST_TIMEZONE = "Asia/Kolkata";
 
 const GOOGLE_REVIEW_URL = "https://g.page/r/CaSto0sK11yGEAE/review";
+const GOOGLE_REVIEW_URLS = {
+  RR001: "https://g.page/r/CaSto0sK11yGEAE/review",
+  RR002: "https://g.page/r/CakKLIEQ8ehYEBM/review",
+};
 
-function googleReviewMessageBlock() {
-  return `\n⭐ *Leave us a Google Review:*\n${GOOGLE_REVIEW_URL}`;
+function getGoogleReviewUrl(bill) {
+  const storeCode = String(bill?.storeCode || window.__activeStore?.code || "RR001").toUpperCase();
+  if (
+    window.__activeStore?.reviewUrl &&
+    String(window.__activeStore.code || "").toUpperCase() === storeCode
+  ) {
+    return window.__activeStore.reviewUrl;
+  }
+  return GOOGLE_REVIEW_URLS[storeCode] || GOOGLE_REVIEW_URL;
+}
+
+function googleReviewMessageBlock(bill) {
+  return `\n*Leave us a Google Review:*\n${getGoogleReviewUrl(bill)}`;
 }
 
 function toIstDateKey(value) {
@@ -2910,31 +2925,7 @@ function formatDeliveryScheduleFromBill(bill) {
 }
 
 function buildWhatsAppBillMessage(bill) {
-  const name = bill.customerName?.trim() || "Customer";
-  const delivery = formatDeliveryScheduleFromBill(bill);
-  const total = formatCurrency(bill.total).replace("\u20B9", "Rs. ");
-
-  let message =
-    `Hi ${name},\n\n` +
-    `Your invoice from *Rinse & Rise Laundryrite* is attached.\n\n` +
-    `Bill No: *#${bill.billNo}*\n` +
-    `Delivery: ${delivery}\n\n` +
-    `*Items:*\n`;
-
-  (bill.items || []).forEach((item, i) => {
-    message += `${i + 1}. ${item.name}\n`;
-  });
-
-  message += `\n`;
-  const offerBlock = formatOfferWhatsAppBlock(bill);
-  if (offerBlock) message += offerBlock;
-  message +=
-    `*TOTAL: ${total}*\n\n` +
-    `Thank you for choosing us!\n` +
-    `Rinse - Rise - Repeat\n` +
-    `Call: 9591506548 | 9 AM - 9 PM` +
-    googleReviewMessageBlock();
-  return message;
+  return `Thank you for choosing us!\n${googleReviewMessageBlock(bill)}`;
 }
 
 function buildWhatsAppShortMessage(bill) {
@@ -3454,35 +3445,7 @@ async function resetWhatsAppConnection() {
 }
 
 function buildBillMessage() {
-  const name = els.customerName.value.trim() || "Customer";
-  const total = getTotal();
-  const billNo = String(billCounter).padStart(4, "0");
-  const date = formatDate(new Date());
-
-  let message = `*RINSE & RISE LAUNDRYRITE*\n`;
-  message += `Rinse · Rise · Repeat\n`;
-  message += `━━━━━━━━━━━━━━━━\n\n`;
-  message += `Bill No: *#${billNo}*\n`;
-  message += `Date: ${date}\n`;
-  message += `Customer: *${name}*\n`;
-  message += `Delivery: *${formatDeliveryScheduleFromBill({ deliveryDate: els.deliveryDate.value, deliveryTime: getDeliveryTimeSlot(), deliveryDisplay: formatDeliveryDateTime() })}*\n\n`;
-  message += `*Items:*\n`;
-
-  billItems.forEach((item, i) => {
-    message += `${i + 1}. ${item.name}\n`;
-  });
-
-  message += `\n━━━━━━━━━━━━━━━━\n`;
-  const offerBlock = formatOfferWhatsAppBlock(getSelectedOffer());
-  if (offerBlock) message += offerBlock;
-  message += `*TOTAL: ${formatCurrency(total)}*\n\n`;
-  message += `Thank you for choosing us!\n`;
-  message += `Free Pickup & Delivery\n`;
-  message += `Call: 9591506548 | 9 AM – 9 PM\n`;
-  message += `Express 24-Hr Delivery`;
-  message += googleReviewMessageBlock();
-
-  return message;
+  return `Thank you for choosing us!\n${googleReviewMessageBlock()}`;
 }
 
 function getDeliveryStatus(bill) {
@@ -5380,29 +5343,7 @@ function buildReceiptFromRecord(bill) {
 }
 
 function buildMessageFromRecord(bill) {
-  let message = `*RINSE & RISE LAUNDRYRITE*\n`;
-  message += `Rinse · Rise · Repeat\n`;
-  message += `━━━━━━━━━━━━━━━━\n\n`;
-  message += `Bill No: *#${bill.billNo}*\n`;
-  message += `Date: ${formatDate(new Date(bill.createdAt))}\n`;
-  message += `Customer: *${bill.customerName || "Customer"}*\n`;
-  message += `Delivery: *${formatDeliveryScheduleFromBill(bill)}*\n\n`;
-  message += `*Items:*\n`;
-
-  bill.items.forEach((item, i) => {
-    message += `${i + 1}. ${item.name}\n`;
-  });
-
-  message += `\n━━━━━━━━━━━━━━━━\n`;
-  const offerBlock = formatOfferWhatsAppBlock(bill);
-  if (offerBlock) message += offerBlock;
-  message += `*TOTAL: ${formatCurrency(bill.total)}*\n\n`;
-  message += `Thank you for choosing us!\n`;
-  message += `Free Pickup & Delivery\n`;
-  message += `Call: 9591506548 | 9 AM – 9 PM`;
-  message += googleReviewMessageBlock();
-
-  return message;
+  return `Thank you for choosing us!\n${googleReviewMessageBlock(bill)}`;
 }
 
 function printHistoryBill(bill, btn) {

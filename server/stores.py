@@ -18,6 +18,7 @@ class StoreConfig:
     hours: str
     pg_schema: str
     sqlite_filename: str
+    review_url: str
 
     def to_dict(self) -> dict[str, object]:
         return {
@@ -30,6 +31,7 @@ class StoreConfig:
             "phone": self.phone,
             "hours": self.hours,
             "schema": self.pg_schema,
+            "reviewUrl": self.review_url,
         }
 
 
@@ -51,6 +53,7 @@ STORES: dict[str, StoreConfig] = {
         hours="9 AM - 9 PM",
         pg_schema="public",
         sqlite_filename="rinse_rise.db",
+        review_url="https://g.page/r/CaSto0sK11yGEAE/review",
     ),
     "RR002": StoreConfig(
         code="RR002",
@@ -63,6 +66,7 @@ STORES: dict[str, StoreConfig] = {
         hours="9 AM - 9 PM",
         pg_schema="rr002",
         sqlite_filename="rinse_rise_rr002.db",
+        review_url="https://g.page/r/CakKLIEQ8ehYEBM/review",
     ),
 }
 

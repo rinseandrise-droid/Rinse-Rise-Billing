@@ -444,7 +444,7 @@ const InvoicePdf = (() => {
       doc.text("Scan to review", qrX + QR_SIZE / 2, qrY + QR_SIZE + 6.5, { align: "center" });
     }
 
-    const filename = `RinseRise-${storeCode}-Invoice-${bill.billNo || "bill"}.pdf`;
+    const filename = "Rinse and rise.pdf";
     const blob = doc.output("blob");
     return { blob, filename };
   }

@@ -221,57 +221,20 @@ def _offer_whatsapp_lines(bill: dict[str, Any]) -> list[str]:
 
 
 def build_whatsapp_message(bill: dict[str, Any]) -> str:
-    bill = normalize_bill_for_pdf(bill)
-    store = get_store(bill.get("storeCode"))
-    name = (bill.get("customerName") or "Customer").strip()
-    delivery = format_delivery_schedule(bill)
-    total = format_currency(bill.get("total", 0))
-    bill_no = bill.get("billNo", "")
-
-    lines = [
-        f"Hi {name},",
-        "",
-        f"Your invoice from *Rinse & Rise Laundryrite ({store.code} - {store.name})* is attached.",
-        "",
-        f"Bill No: *#{bill_no}*",
-        f"Delivery: {delivery}",
-        "",
-        "*Items:*",
-    ]
-
-    for i, item in enumerate(bill.get("items") or [], 1):
-        label = _item_display_name(item)
-        starch_qty = _item_starch_qty(item)
-        if starch_qty > 0:
-            label += f" (+{format_currency(STARCH_RATE)}/pc starch)"
-        lines.append(f"{i}. {label}")
-
-    lines.append("")
-    offer_lines = _offer_whatsapp_lines(bill)
-    if offer_lines:
-        lines.extend(offer_lines)
-        lines.append("")
-    lines.append(f"*TOTAL: {total}*")
-    lines.extend(
+    store = get_store(bill.get("storeCode") if bill else None)
+    review_url = store.review_url or GOOGLE_REVIEW_URL
+    return "\n".join(
         [
-            "",
             "Thank you for choosing us!",
-            "Rinse - Rise - Repeat",
-            f"Store: {store.address}",
-            f"Call: {store.phone} | {store.hours}",
             "",
             "*Leave us a Google Review:*",
-            GOOGLE_REVIEW_URL,
+            review_url,
         ]
     )
-    return "\n".join(lines)
 
 
 def invoice_filename(bill: dict[str, Any]) -> str:
-    store = get_store(bill.get("storeCode"))
-    bill_no = str(bill.get("billNo") or bill.get("id") or "bill")
-    safe = "".join(c if c.isalnum() or c in "-_" else "-" for c in bill_no)
-    return f"RinseRise-{store.code}-Invoice-{safe}.pdf"
+    return "Rinse and rise.pdf"
 
 
 class InvoicePDF(FPDF):
